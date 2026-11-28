@@ -31,6 +31,8 @@ export type {
   PrContentGenerationResult,
   ReviewGuideGenerationInput,
   ReviewGuideGenerationResult,
+  StructuredGenerationInput,
+  StructuredGenerationSchema,
   ThreadTitleGenerationInput,
   ThreadTitleGenerationResult,
   TranscriptionPostProcessingInput,
@@ -47,11 +49,12 @@ type TextGenerationOp =
   | "generateBranchName"
   | "generateThreadTitle"
   | "generateReviewGuide"
-  | "generateTranscriptionPostProcessing";
+  | "generateTranscriptionPostProcessing"
+  | "generateStructured";
 
 const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
-  operation: TextGenerationOp,
+  operation: string,
   instanceId: ProviderInstanceId,
 ): Effect.Effect<ProviderInstance["textGeneration"], TextGenerationError> =>
   registry.getInstance(instanceId).pipe(
@@ -238,6 +241,109 @@ export const make = Effect.gen(function* () {
               modelSelection,
             });
           }),
+      );
+    }),
+    // Auto routing and DAG planning must run on the exact configured model rather than swapping silently.
+    generateStructured: Effect.fn("TextGeneration.generateStructured")(function* <
+      S extends import("@t3tools/provider-core/server/textGeneration").StructuredGenerationSchema,
+    >(input: import("@t3tools/provider-core/server/textGeneration").StructuredGenerationInput<S>) {
+      const op = input.operation ?? "generateStructured";
+      const withOpError = (error: TextGenerationError) =>
+        error.operation === op
+          ? error
+          : new TextGenerationError({
+              operation: op,
+              detail: error.detail,
+              ...(error.cause === undefined ? {} : { cause: error.cause }),
+            });
+      const textGenerator = yield* textGenerators.runner(input.modelSelection.instanceId);
+      if (textGenerator !== undefined) {
+        return yield* textGenerator({
+          operation: "generateStructured",
+          cwd: input.cwd,
+          prompt: input.prompt,
+          outputSchema: input.outputSchema,
+          modelSelection: input.modelSelection,
+        }).pipe(Effect.mapError(withOpError));
+      }
+      const snapshots = yield* registry.listInstances.pipe(
+        Effect.flatMap((instances) =>
+          Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot),
+        ),
+      );
+      const settings = yield* serverSettings.getSettings.pipe(
+        Effect.mapError(
+          (cause) =>
+            new TextGenerationError({
+              operation: op,
+              detail: "Could not read server settings.",
+              cause,
+            }),
+        ),
+      );
+      const selected = snapshots.find(
+        (provider) => provider.instanceId === input.modelSelection.instanceId,
+      );
+      if (selected === undefined) {
+        return yield* new TextGenerationError({
+          operation: op,
+          detail: `No provider instance registered for id '${input.modelSelection.instanceId}'.`,
+        });
+      }
+      if (
+        !selected.enabled ||
+        !resolveProjectProviderInstanceEnabled(
+          settings,
+          input.projectId ?? null,
+          selected.instanceId,
+        )
+      ) {
+        return yield* new TextGenerationError({
+          operation: op,
+          detail: `Provider '${selected.instanceId}' is disabled for text generation.`,
+        });
+      }
+      if (
+        !isProviderAvailable(selected) ||
+        (selected.status === "error" &&
+          (!selected.installed || selected.auth.status === "unauthenticated"))
+      ) {
+        return yield* new TextGenerationError({
+          operation: op,
+          detail: `Provider '${selected.instanceId}' is not available.`,
+        });
+      }
+      if (
+        !isProviderTextGenerationCapable(selected) ||
+        selected.models.find((model) => model.slug === input.modelSelection.model)
+          ?.supportsTextGeneration === false
+      ) {
+        return yield* new TextGenerationError({
+          operation: op,
+          detail: `Model '${input.modelSelection.model}' on '${selected.instanceId}' does not support text generation.`,
+        });
+      }
+      const now = DateTime.toEpochMillis(yield* DateTime.now);
+      if (exhaustedUsageWindow(selected, now, input.modelSelection.model)) {
+        return yield* new TextGenerationError({
+          operation: op,
+          detail: `Model '${input.modelSelection.model}' on '${selected.instanceId}' has exhausted its usage window.`,
+        });
+      }
+      return yield* installationGate.execute(
+        input.modelSelection.instanceId,
+        resolveInstance(registry, op, input.modelSelection.instanceId).pipe(
+          Effect.flatMap((service) =>
+            service.generateStructured
+              ? service.generateStructured(input).pipe(Effect.mapError(withOpError))
+              : Effect.fail(
+                  new TextGenerationError({
+                    operation: op,
+                    detail: `Provider '${input.modelSelection.instanceId}' does not support structured generation.`,
+                  }),
+                ),
+          ),
+        ),
       );
     }),
   });

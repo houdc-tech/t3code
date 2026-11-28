@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
   MessageId,
   EventId,
   NodeId,
@@ -42,6 +43,7 @@ import {
   orchestrationCommandsTotal,
 } from "../observability/Metrics.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -101,17 +103,24 @@ it.effect("admits local delegated work only within the depth and concurrency lim
       createdBy: "user",
       creationSource: "web",
     });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("start-delegation-limits"),
-      threadId: rootId,
-      messageId: MessageId.make("message:delegation-limits"),
-      text: "Delegate the work",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-delegation-limits"),
+        threadId: rootId,
+        messageId: MessageId.make("message:delegation-limits"),
+        text: "Delegate the work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("start-delegation-limits")],
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+      );
     const delegate = Effect.fnUntraced(function* (parentThreadId: ThreadId, key: string) {
       const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
       const run = runs[0]!;
@@ -140,7 +149,42 @@ it.effect("admits local delegated work only within the depth and concurrency lim
     const accepted = ["a", "b", "c", "d"][results.findIndex(Result.isSuccess)]!;
     assert.isTrue((yield* delegate(rootId, accepted)).replayed);
 
-    const child = (yield* projections.getThreadRecords(rootId, ["subagents"])).subagents[0]!
+    const depthRootId = ThreadId.make("thread:delegation-depth");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-delegation-depth"),
+      threadId: depthRootId,
+      projectId: ProjectId.make("project:delegation-limits"),
+      title: "Delegation depth",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-delegation-depth"),
+        threadId: depthRootId,
+        messageId: MessageId.make("message:delegation-depth"),
+        text: "Delegate with depth",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("start-delegation-depth")],
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+      );
+
+    yield* delegate(depthRootId, "depth-root");
+    const child = (yield* projections.getThreadRecords(depthRootId, ["subagents"])).subagents[0]!
       .childThreadId!;
     yield* delegate(child, "nested");
     const grandchild = (yield* projections.getThreadRecords(child, ["subagents"])).subagents[0]!
@@ -154,6 +198,413 @@ it.effect("admits local delegated work only within the depth and concurrency lim
       [],
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+const claudeInstanceId = ProviderInstanceId.make("claudeAgent");
+const claudeModelSelection = { instanceId: claudeInstanceId, model: "claude-opus-5-5" };
+const claudeAdapter = {
+  instanceId: claudeInstanceId,
+  driver: ProviderDriverKind.make("claudeAgent"),
+  getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("No provider process needed for metadata controls"),
+} as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const scopedDelegationLayer = (autoOrchestration: typeof DEFAULT_AUTO_ORCHESTRATION_SETTINGS) => {
+  const db = SqlitePersistence.layerMemory;
+  return Layer.mergeAll(
+    db,
+    ProjectionStore.layer.pipe(Layer.provide(db)),
+    EffectOutbox.layer.pipe(Layer.provide(db)),
+    ProviderReplayHarness.layerWithRegistry(
+      { name: "scoped-delegation" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter, claudeAdapter]),
+      {
+        databaseLayer: db,
+        runEffectWorker: false,
+        serverSettings: { autoOrchestration },
+      },
+    ),
+  );
+};
+
+it.effect("leaves manual delegation unaffected by auto cross-provider and budget limits", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const rootId = ThreadId.make("thread:manual-delegation");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-manual-delegation"),
+      threadId: rootId,
+      projectId: ProjectId.make("project:manual-delegation"),
+      title: "Manual delegation",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-manual-delegation"),
+      threadId: rootId,
+      messageId: MessageId.make("message:manual-delegation"),
+      text: "Manual root run",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const delegate = Effect.fnUntraced(function* (
+      parentThreadId: ThreadId,
+      key: string,
+      targetSelection: typeof modelSelection = modelSelection,
+    ) {
+      const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const run = runs[0]!;
+      return yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`manual-delegate:${key}`),
+        parentThreadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId!,
+        task: `Manual task ${key}`,
+        modelSelection: targetSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    });
+
+    // All exceed auto limits (maxConcurrentTasks: 1, maxDepth: 1, maxTotalRuns: 2, allowCrossProviderDelegation: false).
+    yield* delegate(rootId, "same-1");
+    yield* delegate(rootId, "cross-provider", claudeModelSelection);
+    const firstChild = (yield* projections.getThreadRecords(rootId, ["subagents"])).subagents[0]!
+      .childThreadId!;
+    yield* delegate(firstChild, "depth-2");
+    assert.equal(
+      (yield* projections.getThreadRecords(firstChild, ["subagents"])).subagents.length,
+      1,
+    );
+  }).pipe(
+    Effect.provide(
+      scopedDelegationLayer({
+        ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+        allowCrossProviderDelegation: false,
+        delegation: {
+          ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS.delegation,
+          maxDepth: 1,
+          maxConcurrentTasks: 1,
+          maxTasksPerRun: 1,
+          maxTotalRuns: 2,
+        },
+      }),
+    ),
+  ),
+);
+
+it.effect("enforces cross-provider and lineage-wide budgets across nested Auto descendants", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const rootId = ThreadId.make("thread:auto-lineage-concurrency");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-auto-lineage-concurrency"),
+      threadId: rootId,
+      projectId: ProjectId.make("project:auto-lineage-concurrency"),
+      title: "Auto lineage concurrency",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-auto-lineage-concurrency"),
+        threadId: rootId,
+        messageId: MessageId.make("message:auto-lineage-concurrency"),
+        text: "Auto root run",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("start-auto-lineage-concurrency")],
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+      );
+
+    const delegate = Effect.fnUntraced(function* (
+      parentThreadId: ThreadId,
+      key: string,
+      targetSelection: typeof modelSelection = modelSelection,
+    ) {
+      const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const run = runs[0]!;
+      return yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`auto-lineage:${key}`),
+        parentThreadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId!,
+        task: `Auto lineage task ${key}`,
+        modelSelection: targetSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    });
+
+    const crossErr = yield* delegate(rootId, "cross-root", claudeModelSelection).pipe(Effect.flip);
+    assert.include(
+      userFacingDispatchErrorMessage(crossErr),
+      "Cross-provider delegation is disabled",
+    );
+
+    yield* delegate(rootId, "child-1");
+    yield* delegate(rootId, "child-2");
+    const rootChildren = (yield* projections.getThreadRecords(rootId, ["subagents"])).subagents;
+    const child1 = rootChildren[0]!.childThreadId!;
+    const child2 = rootChildren[1]!.childThreadId!;
+
+    const crossChildErr = yield* delegate(child1, "cross-child", claudeModelSelection).pipe(
+      Effect.flip,
+    );
+    assert.include(
+      userFacingDispatchErrorMessage(crossChildErr),
+      "Cross-provider delegation is disabled",
+    );
+
+    yield* delegate(child1, "grandchild-1");
+    const siblingBranchLimit = yield* delegate(child2, "grandchild-2").pipe(Effect.flip);
+    assert.include(userFacingDispatchErrorMessage(siblingBranchLimit), "concurrent tasks: 3");
+  }).pipe(
+    Effect.provide(
+      scopedDelegationLayer({
+        ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+        allowCrossProviderDelegation: false,
+        delegation: {
+          ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS.delegation,
+          maxDepth: 4,
+          maxConcurrentTasks: 3,
+          maxTasksPerRun: 10,
+          maxTotalRuns: 10,
+        },
+      }),
+    ),
+  ),
+);
+
+it.effect("enforces maxTotalRuns across an Auto lineage", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const runBudgetRoot = ThreadId.make("thread:auto-total-runs");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-auto-total-runs"),
+      threadId: runBudgetRoot,
+      projectId: ProjectId.make("project:auto-total-runs"),
+      title: "Auto total runs",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-auto-total-runs"),
+        threadId: runBudgetRoot,
+        messageId: MessageId.make("message:auto-total-runs"),
+        text: "Auto total runs root",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("start-auto-total-runs")],
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+      );
+    const rootRun = (yield* projections.getThreadRecords(runBudgetRoot, ["runs"])).runs[0]!;
+    const spawnRun = (key: string) =>
+      orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`runs-budget:${key}`),
+        parentThreadId: runBudgetRoot,
+        parentRunId: rootRun.id,
+        parentNodeId: rootRun.rootNodeId!,
+        task: `Task ${key}`,
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    yield* spawnRun("1");
+    yield* spawnRun("2");
+    yield* spawnRun("3");
+    const runsErr = yield* spawnRun("4").pipe(Effect.flip);
+    assert.include(userFacingDispatchErrorMessage(runsErr), "total runs: 4");
+  }).pipe(
+    Effect.provide(
+      scopedDelegationLayer({
+        ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+        delegation: {
+          ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS.delegation,
+          maxConcurrentTasks: 8,
+          maxTasksPerRun: 10,
+          maxTotalRuns: 4,
+        },
+      }),
+    ),
+  ),
+);
+
+it.effect("enforces maxEstimatedTokens across descendant turns in an Auto lineage", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const tokenRoot = ThreadId.make("thread:auto-token-budget");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-auto-token-budget"),
+      threadId: tokenRoot,
+      projectId: ProjectId.make("project:auto-token-budget"),
+      title: "Auto token budget",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-auto-token-budget"),
+        threadId: tokenRoot,
+        messageId: MessageId.make("message:auto-token-budget"),
+        text: "Auto token budget root",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("start-auto-token-budget")],
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+      );
+    const rootRun = (yield* projections.getThreadRecords(tokenRoot, ["runs"])).runs[0]!;
+    const spawnRun = (key: string) =>
+      orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`token-budget:${key}`),
+        parentThreadId: tokenRoot,
+        parentRunId: rootRun.id,
+        parentNodeId: rootRun.rootNodeId!,
+        task: `Token task ${key}`,
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    yield* spawnRun("1");
+
+    const now = yield* DateTime.now;
+    const childThreadId = (yield* projections.getThreadRecords(tokenRoot, ["subagents"]))
+      .subagents[0]!.childThreadId!;
+    const childRun = (yield* projections.getThreadRecords(childThreadId, ["runs"])).runs[0]!;
+    const childProviderThreadId = ProviderThreadId.make("provider-thread:token-child");
+    yield* projections.apply({
+      id: EventId.make("token-child:provider-thread"),
+      type: "provider-thread.updated",
+      threadId: childThreadId,
+      occurredAt: now,
+      payload: {
+        id: childProviderThreadId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        providerSessionId: ProviderSessionId.make("session:token-child"),
+        appThreadId: childThreadId,
+        ownerNodeId: null,
+        nativeThreadRef: {
+          driver: adapter.driver,
+          nativeId: "native:token-child",
+          strength: "strong",
+        },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("token-child:provider-turn"),
+      type: "provider-turn.updated",
+      threadId: childThreadId,
+      runId: childRun.id,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("provider-turn:token-child"),
+        providerThreadId: childProviderThreadId,
+        nodeId: childRun.rootNodeId!,
+        runAttemptId: childRun.activeAttemptId,
+        nativeTurnRef: {
+          driver: adapter.driver,
+          nativeId: "native:token-turn",
+          strength: "strong",
+        },
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        tokenUsage: { usedTokens: 6_000, updatedAt: DateTime.formatIso(now) },
+      },
+    });
+
+    const tokenErr = yield* spawnRun("2").pipe(Effect.flip);
+    assert.include(userFacingDispatchErrorMessage(tokenErr), "estimated tokens: 5000");
+  }).pipe(
+    Effect.provide(
+      scopedDelegationLayer({
+        ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+        delegation: {
+          ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS.delegation,
+          maxConcurrentTasks: 8,
+          maxTasksPerRun: 10,
+          maxTotalRuns: 20,
+          maxEstimatedTokens: 5_000,
+        },
+      }),
+    ),
+  ),
 );
 
 it.effect.each(

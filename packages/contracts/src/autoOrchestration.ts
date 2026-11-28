@@ -111,6 +111,12 @@ const DelegationLimits = Schema.Struct({
   maxTasksPerRun: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })).pipe(
     Schema.withDecodingDefault(Effect.succeed(10)),
   ),
+  maxTotalRuns: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 200 })).pipe(
+    Schema.withDecodingDefault(Effect.succeed(25)),
+  ),
+  maxEstimatedTokens: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 50_000_000 })),
+  ),
   taskTimeoutSeconds: Schema.Int.check(Schema.isBetween({ minimum: 15, maximum: 3600 })).pipe(
     Schema.withDecodingDefault(Effect.succeed(600)),
   ),
@@ -126,7 +132,6 @@ export const AutoOrchestrationSettings = Schema.Struct({
   defaultExecutionMode: ExecutionMode.pipe(Schema.withDecodingDefault(Effect.succeed("manual"))),
   routerModelSelection: Schema.optionalKey(ModelSelection),
   plannerModelSelection: Schema.optionalKey(ModelSelection),
-  coordinatorModelSelection: Schema.optionalKey(ModelSelection),
   taskPreferences: Schema.Record(
     Schema.String,
     Schema.Struct({

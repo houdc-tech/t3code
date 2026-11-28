@@ -30,6 +30,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as AutoOrchestrationStore from "./AutoOrchestrationStore.ts";
 import * as AutoRouter from "./AutoRouter.ts";
@@ -81,6 +83,8 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const settings = yield* ServerSettings.ServerSettingsService;
   const router = yield* AutoRouter.AutoRouter;
+  const textGeneration = yield* Effect.serviceOption(TextGeneration.TextGeneration);
+  const textGenerators = yield* Effect.serviceOption(TextGenerators.TextGenerators);
   const git = yield* GitVcsDriver.GitVcsDriver;
   const merger = yield* WorktreeIntegration.WorktreeIntegration;
   const ids = yield* IdAllocator.IdAllocatorV2;
@@ -532,11 +536,24 @@ const make = Effect.gen(function* () {
                 }),
             ),
           );
-        const plan = yield* planAutoTasks({
+        let planEffect = planAutoTasks({
           text: request.text,
           taskType: run.autoRouting?.taskType ?? "qa",
           settings: effective,
+          cwd: thread.worktreePath ?? projectRoot,
+          projectId: thread.projectId,
         });
+        if (Option.isSome(textGeneration)) {
+          planEffect = planEffect.pipe(
+            Effect.provideService(TextGeneration.TextGeneration, textGeneration.value),
+          );
+        }
+        if (Option.isSome(textGenerators)) {
+          planEffect = planEffect.pipe(
+            Effect.provideService(TextGenerators.TextGenerators, textGenerators.value),
+          );
+        }
+        const plan = yield* planEffect;
         if (plan === undefined)
           return yield* new GraphStopped({
             phase: "failed",

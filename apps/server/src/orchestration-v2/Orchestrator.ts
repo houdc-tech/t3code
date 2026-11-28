@@ -86,6 +86,7 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import {
@@ -10264,15 +10265,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const settings = yield* serverSettings.getSettings.pipe(mapDispatchError(command));
-      const policy =
-        settings.projectSettingsOverrides[parentProjection.thread.projectId]?.autoOrchestration ??
-        settings.autoOrchestration;
+      const policy = resolveProjectSettings(settings, parentProjection.thread.projectId).settings
+        .autoOrchestration;
+      const delegationUsage = yield* projectionStore
+        .getDelegationUsage(command.parentThreadId, parentRun.id)
+        .pipe(
+          Effect.mapError(
+            (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+          ),
+        );
+      const inAutoLineage = managedTask !== undefined || delegationUsage.autoRoot !== null;
+      const crossProvider =
+        command.modelSelection.instanceId !== parentRun.providerInstanceId ||
+        (delegationUsage.autoRoot !== null &&
+          command.modelSelection.instanceId !== delegationUsage.autoRoot.providerInstanceId);
       if (
         managedTask !== undefined &&
         (!policy.enabled ||
           policy.providerPolicies[command.modelSelection.instanceId]?.enabledForAuto === false ||
-          (!policy.allowCrossProviderDelegation &&
-            command.modelSelection.instanceId !== parentRun.providerInstanceId))
+          (!policy.allowCrossProviderDelegation && crossProvider))
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -10280,13 +10291,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Auto Orchestration no longer allows that worker in this project.",
         });
       }
-      // Runs under the parent's dispatch lock so concurrent requests cannot share a slot.
-      yield* assertDelegationAllowed({
-        parent: parentProjection.thread,
-        limits: policy.delegation,
-        findAncestor: findThread,
-        loadUsage: projectionStore.getDelegationUsage(command.parentThreadId, parentRun.id),
-      }).pipe(mapDispatchError(command));
+      if (inAutoLineage) {
+        if (!policy.allowCrossProviderDelegation && crossProvider) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Cross-provider delegation is disabled by Auto Orchestration policy.",
+          });
+        }
+        if (
+          managedTask === undefined &&
+          policy.providerPolicies[command.modelSelection.instanceId]?.enabledForAuto === false
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "Auto Orchestration does not allow delegating to that provider in this project.",
+          });
+        }
+        // Runs under the Auto lineage's ancestor locks so concurrent descendants cannot share a slot.
+        yield* assertDelegationAllowed({
+          parent: parentProjection.thread,
+          limits: policy.delegation,
+          findAncestor: findThread,
+          loadUsage: Effect.succeed(delegationUsage),
+        }).pipe(mapDispatchError(command));
+      }
       const parentNode = parentProjection.nodes.find(
         (candidate) => candidate.id === command.parentNodeId,
       );
@@ -17284,6 +17314,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const subagentAncestors = Effect.fn("Orchestrator.subagentAncestors")(function* (
+    threadId: ThreadId,
+  ) {
+    const ancestors: Array<ThreadId> = [];
+    const seen = new Set<ThreadId>([threadId]);
+    let cursor = threadId;
+    for (let hop = 0; hop < 16; hop += 1) {
+      const current = yield* projectionStore.findThread(cursor);
+      const next =
+        current !== null &&
+        current.lineage.relationshipToParent === "subagent" &&
+        current.lineage.parentThreadId !== null &&
+        current.forkedFrom?.type === "node"
+          ? current.lineage.parentThreadId
+          : undefined;
+      if (next === undefined || seen.has(next)) break;
+      seen.add(next);
+      ancestors.push(next);
+      cursor = next;
+    }
+    return ancestors;
+  });
+
+  // Acquires subagent ancestor locks top-down (root -> ... -> parent) to keep lock order acyclic.
+  const withSubagentAncestorLocks = <A, E, R>(
+    threadId: ThreadId,
+    dispatch: Effect.Effect<A, E, R>,
+  ) =>
+    subagentAncestors(threadId).pipe(
+      Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+      Effect.flatMap((ancestors) =>
+        ancestors.reduce(
+          (locked, ancestorId) => threadDispatch.withLock(ancestorId, locked),
+          dispatch,
+        ),
+      ),
+    );
+
   // dispatchWithReceiptEffect owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
     // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
@@ -17331,6 +17399,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* command.type === "thread.delete"
         ? threadDispatch.withDeletionLock(cascade)
         : cascade;
+    }
+    if (command.type === "delegated_task.request") {
+      return yield* withSubagentAncestorLocks(command.parentThreadId, dispatch);
     }
     // Taken before the lineage read, so a message whose read yields keeps its
     // place ahead of later messages to the same thread.

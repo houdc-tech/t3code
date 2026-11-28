@@ -6,18 +6,21 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  TextGenerationError,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import { decodeJsonReply } from "@t3tools/provider-core/server/textGenerationOperations";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as AgentCapabilityRegistry from "./AgentCapabilityRegistry.ts";
@@ -79,10 +82,7 @@ function routerLayer(
   cooldown: boolean,
   modelReply?: string,
   overrides?: Partial<
-    Pick<
-      typeof DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
-      "taskPreferences" | "coordinatorModelSelection" | "autoEscalateToMultiAgent"
-    >
+    Pick<typeof DEFAULT_AUTO_ORCHESTRATION_SETTINGS, "taskPreferences" | "autoEscalateToMultiAgent">
   >,
 ) {
   return AutoRouter.layer.pipe(
@@ -222,21 +222,6 @@ it.effect("uses the configured task backup when the primary cannot run", () =>
   ),
 );
 
-it.effect("prefers the configured Multi-Agent coordinator over provider priority", () =>
-  Effect.gen(function* () {
-    const router = yield* AutoRouter.AutoRouter;
-    const selected = yield* router.select({
-      ...input,
-      text: "Design this architecture.",
-      preference: "multi-agent",
-    });
-    assert.deepEqual(selected?.modelSelection, input.baseline);
-    assert.equal(selected?.decision.mode, "multi-agent");
-  }).pipe(
-    Effect.provide(routerLayer(false, undefined, { coordinatorModelSelection: input.baseline })),
-  ),
-);
-
 it.effect("selects a fallback before execution without widening runtime modes", () =>
   Effect.gen(function* () {
     const router = yield* AutoRouter.AutoRouter;
@@ -248,6 +233,155 @@ it.effect("selects a fallback before execution without widening runtime modes", 
       .pipe(Effect.flip);
     assert.equal(unavailable.reason, "no_candidate");
   }).pipe(Effect.provide(routerLayer(true))),
+);
+
+it.effect("routes compound EN/ZH intents and real providers without supportedRuntimeModes", () =>
+  Effect.gen(function* () {
+    const router = yield* AutoRouter.AutoRouter;
+    const implAndTest = yield* router.select({
+      ...input,
+      text: "Implement caching and run tests.",
+      runtimeMode: "full-access",
+    });
+    assert.equal(implAndTest?.decision.taskType, "code_edit");
+    assert.equal(implAndTest?.modelSelection.instanceId, alternativeId);
+
+    const designAndImpl = yield* router.select({
+      ...input,
+      text: "Design and implement auth middleware.",
+      runtimeMode: "full-access",
+    });
+    assert.equal(designAndImpl?.decision.taskType, "code_edit");
+    assert.equal(designAndImpl?.modelSelection.instanceId, alternativeId);
+
+    const addTests = yield* router.select({
+      ...input,
+      text: "Add unit tests for AutoRouter.",
+    });
+    assert.equal(addTests?.decision.taskType, "code_edit");
+
+    const reviewChange = yield* router.select({
+      ...input,
+      text: "Review this change.",
+    });
+    assert.equal(reviewChange?.decision.taskType, "review");
+
+    const zhDesignImplTest = yield* router.select({
+      ...input,
+      text: "设计并实现缓存层并补充测试",
+    });
+    assert.equal(zhDesignImplTest?.decision.taskType, "code_edit");
+
+    const zhReviewFix = yield* router.select({
+      ...input,
+      text: "审查代码并修复问题",
+    });
+    assert.equal(zhReviewFix?.decision.taskType, "debug");
+  }).pipe(
+    Effect.provide(
+      AutoRouter.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              providerInstances: configured,
+              projectSettingsOverrides: {
+                [project]: {
+                  autoOrchestration: {
+                    ...policy,
+                    defaultExecutionMode: "auto",
+                  },
+                },
+              },
+            }),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                { ...provider(baselineId), supportedRuntimeModes: undefined },
+                { ...provider(alternativeId), supportedRuntimeModes: undefined },
+              ]),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([baselineId, alternativeId]),
+            }),
+            Layer.succeed(AgentCapabilityRegistry.AgentCapabilityRegistry, {
+              quotaSnapshot: Effect.succeed({ nowMs: 100, sources: [], cooldowns: new Map() }),
+            }),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect(
+  "preserves user baseline options when keeping current model and supports TextGeneration classifiers",
+  () =>
+    Effect.gen(function* () {
+      const router = yield* AutoRouter.AutoRouter;
+      const kept = yield* router.select({
+        ...input,
+        baseline: {
+          instanceId: baselineId,
+          model: "capable",
+          options: [{ id: "effort", value: "high" }],
+        },
+        text: "Explain this output.",
+      });
+      assert.deepEqual(kept?.modelSelection, {
+        instanceId: baselineId,
+        model: "capable",
+        options: [{ id: "effort", value: "high" }],
+      });
+      assert.equal(kept?.decision.classification, "model");
+      assert.equal(kept?.decision.taskType, "qa");
+
+      const failedFallback = yield* router.select({
+        ...input,
+        text: "Trigger classifier error.",
+      });
+      assert.equal(failedFallback?.decision.taskType, "qa");
+      assert.isUndefined(failedFallback?.decision.classification);
+    }).pipe(
+      Effect.provide(
+        AutoRouter.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                providerInstances: configured,
+                projectSettingsOverrides: {
+                  [project]: {
+                    autoOrchestration: {
+                      ...policy,
+                      defaultExecutionMode: "auto",
+                      routerModelSelection: { instanceId: alternativeId, model: "capable" },
+                    },
+                  },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider(baselineId), provider(alternativeId)]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () => Effect.succeed([baselineId, alternativeId]),
+              }),
+              Layer.mock(TextGeneration.TextGeneration)({
+                generateStructured: (req) => {
+                  if (req.prompt.includes("Trigger classifier error")) {
+                    return Effect.fail(
+                      new TextGenerationError({ operation: "classifyAutoTask", detail: "boom" }),
+                    );
+                  }
+                  const decode = Schema.decodeUnknownEffect(req.outputSchema);
+                  return decode({ taskType: "qa", complex: false }).pipe(Effect.orDie);
+                },
+              }),
+              Layer.succeed(AgentCapabilityRegistry.AgentCapabilityRegistry, {
+                quotaSnapshot: Effect.succeed({ nowMs: 100, sources: [], cooldowns: new Map() }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
 );
 
 const eligibleRouterLayer = (

@@ -550,6 +550,18 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface AutoDelegationUsage {
+  readonly autoRoot: {
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly providerInstanceId: ProviderInstanceId;
+  } | null;
+  readonly active: number;
+  readonly inRun: number;
+  readonly totalRuns: number;
+  readonly estimatedTokens: number;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -583,7 +595,7 @@ export interface ProjectionStoreV2Shape {
   readonly getDelegationUsage: (
     threadId: ThreadId,
     runId: RunId,
-  ) => Effect.Effect<{ readonly active: number; readonly inRun: number }, ProjectionStoreV2Error>;
+  ) => Effect.Effect<AutoDelegationUsage, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
@@ -6847,15 +6859,147 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
-    const getDelegationUsage: ProjectionStoreV2Shape["getDelegationUsage"] = (threadId, runId) =>
-      sql<{ active: number; inRun: number }>`SELECT
-        COUNT(*) FILTER (WHERE status IN ('pending', 'running', 'waiting')) AS active,
-        COUNT(*) FILTER (WHERE run_id = ${runId}) AS inRun
-        FROM orchestration_v2_projection_subagents
-        WHERE thread_id = ${threadId} AND origin = 'app_owned'`.pipe(
-        Effect.map((rows) => rows[0] ?? { active: 0, inRun: 0 }),
-        Effect.mapError(controlReadError(threadId)),
-      );
+    const getDelegationUsage: ProjectionStoreV2Shape["getDelegationUsage"] = Effect.fn(
+      "ProjectionStore.getDelegationUsage",
+    )(function* (threadId, runId) {
+      const rootRows = yield* sql<{
+        readonly thread_id: string;
+        readonly run_id: string;
+        readonly provider_instance_id: string;
+      }>`
+        WITH RECURSIVE lineage(thread_id, run_id, provider_instance_id, is_auto, depth) AS (
+          SELECT
+            r.thread_id,
+            r.run_id,
+            COALESCE(json_extract(r.payload_json, '$.providerInstanceId'), r.provider),
+            CASE
+              WHEN json_extract(r.payload_json, '$.autoRouting') IS NOT NULL
+                OR json_extract(r.payload_json, '$.autoManagedTask') = 1
+              THEN 1
+              ELSE 0
+            END,
+            0
+          FROM orchestration_v2_projection_runs AS r
+          WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
+          UNION ALL
+          SELECT
+            pr.thread_id,
+            pr.run_id,
+            COALESCE(json_extract(pr.payload_json, '$.providerInstanceId'), pr.provider),
+            CASE
+              WHEN json_extract(pr.payload_json, '$.autoRouting') IS NOT NULL
+                OR json_extract(pr.payload_json, '$.autoManagedTask') = 1
+              THEN 1
+              ELSE 0
+            END,
+            l.depth + 1
+          FROM lineage AS l
+          JOIN orchestration_v2_projection_subagents AS s
+            ON s.child_thread_id = l.thread_id
+           AND s.origin = 'app_owned'
+           AND s.run_id IS NOT NULL
+          JOIN orchestration_v2_projection_runs AS pr
+            ON pr.thread_id = s.thread_id
+           AND pr.run_id = s.run_id
+          WHERE l.depth < 16
+        )
+        SELECT thread_id, run_id, provider_instance_id
+        FROM lineage
+        WHERE is_auto = 1
+        ORDER BY depth DESC
+        LIMIT 1
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+
+      const autoRootRow = rootRows[0];
+      if (autoRootRow === undefined) {
+        return {
+          autoRoot: null,
+          active: 0,
+          inRun: 0,
+          totalRuns: 0,
+          estimatedTokens: 0,
+        };
+      }
+
+      const usageRows = yield* sql<{
+        readonly active: number;
+        readonly inRun: number;
+        readonly totalRuns: number;
+        readonly estimatedTokens: number;
+      }>`
+        WITH RECURSIVE tree_tasks(subagent_id, child_thread_id, status, depth) AS (
+          SELECT subagent_id, child_thread_id, status, 1
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${autoRootRow.thread_id}
+            AND run_id = ${autoRootRow.run_id}
+            AND origin = 'app_owned'
+          UNION ALL
+          SELECT s.subagent_id, s.child_thread_id, s.status, t.depth + 1
+          FROM orchestration_v2_projection_subagents AS s
+          JOIN tree_tasks AS t
+            ON s.thread_id = t.child_thread_id
+          WHERE s.origin = 'app_owned'
+            AND t.child_thread_id IS NOT NULL
+            AND t.depth < 16
+        ),
+        descendant_threads(thread_id) AS (
+          SELECT DISTINCT child_thread_id
+          FROM tree_tasks
+          WHERE child_thread_id IS NOT NULL
+        )
+        SELECT
+          (SELECT COUNT(*) FROM tree_tasks WHERE status IN ('pending', 'running', 'waiting')) AS active,
+          (SELECT COUNT(*) FROM tree_tasks) AS inRun,
+          (
+            (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = ${autoRootRow.thread_id} AND run_id = ${autoRootRow.run_id}) +
+            (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id IN (SELECT thread_id FROM descendant_threads))
+          ) AS totalRuns,
+          (
+            COALESCE((
+              SELECT SUM(
+                COALESCE(
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.inputTokens') AS INTEGER) +
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.outputTokens') AS INTEGER),
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.usedTokens') AS INTEGER),
+                  0
+                )
+              )
+              FROM orchestration_v2_projection_provider_turns AS pt
+              LEFT JOIN orchestration_v2_projection_run_attempts AS ra
+                ON ra.attempt_id = pt.run_attempt_id
+              LEFT JOIN orchestration_v2_projection_nodes AS n
+                ON n.node_id = pt.node_id
+              WHERE pt.thread_id = ${autoRootRow.thread_id}
+                AND COALESCE(ra.run_id, n.run_id) = ${autoRootRow.run_id}
+            ), 0) +
+            COALESCE((
+              SELECT SUM(
+                COALESCE(
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.inputTokens') AS INTEGER) +
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.outputTokens') AS INTEGER),
+                  CAST(json_extract(pt.payload_json, '$.tokenUsage.usedTokens') AS INTEGER),
+                  0
+                )
+              )
+              FROM orchestration_v2_projection_provider_turns AS pt
+              WHERE pt.thread_id IN (SELECT thread_id FROM descendant_threads)
+            ), 0)
+          ) AS estimatedTokens
+      `.pipe(Effect.mapError(controlReadError(threadId)));
+
+      const usage = usageRows[0];
+      return {
+        autoRoot: {
+          threadId: ThreadId.make(autoRootRow.thread_id),
+          runId: RunId.make(autoRootRow.run_id),
+          providerInstanceId: ProviderInstanceId.make(autoRootRow.provider_instance_id),
+        },
+        active: usage?.active ?? 0,
+        inRun: usage?.inRun ?? 0,
+        totalRuns: usage?.totalRuns ?? 0,
+        estimatedTokens: usage?.estimatedTokens ?? 0,
+      };
+    });
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
       threadId,
     ) =>

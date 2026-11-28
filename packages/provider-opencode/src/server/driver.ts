@@ -1,6 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   ProviderDriverKind,
+  TextGenerationError,
   settingsSecretLiteral,
   type ServerProviderModel,
 } from "@t3tools/contracts";
@@ -239,6 +240,25 @@ function selectOpenCodeRuntimeTextGeneration(
       byOpenCodeRuntime(resolve, {
         v1: v1.generateTranscriptionPostProcessing(input),
         v2: v2.generateTranscriptionPostProcessing(input),
+      }),
+    generateStructured: (input) =>
+      byOpenCodeRuntime(resolve, {
+        v1: v1.generateStructured
+          ? v1.generateStructured(input)
+          : Effect.fail(
+              new TextGenerationError({
+                operation: input.operation ?? "generateStructured",
+                detail: "OpenCode v1 does not support structured generation.",
+              }),
+            ),
+        v2: v2.generateStructured
+          ? v2.generateStructured(input)
+          : Effect.fail(
+              new TextGenerationError({
+                operation: input.operation ?? "generateStructured",
+                detail: "OpenCode v2 does not support structured generation.",
+              }),
+            ),
       }),
   };
 }

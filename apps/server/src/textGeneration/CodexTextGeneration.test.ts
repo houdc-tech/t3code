@@ -6,6 +6,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { decodeJsonReply } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -932,5 +933,118 @@ it.effect(
       expect(failure.detail).toMatch(
         /^Review guides need a coding agent that can read the checkout/,
       );
+    }),
+);
+
+it.effect(
+  "TextGeneration.generateStructured targets the exact configured provider without silent swap",
+  () =>
+    Effect.gen(function* () {
+      const codex = ProviderInstanceId.make("codex");
+      const claude = ProviderInstanceId.make("claudeAgent");
+      const calls: ModelSelection[] = [];
+      const schema = Schema.Struct({ ok: Schema.Boolean });
+      const makeInstance = (
+        id: ProviderInstanceId,
+        driverName: "codex" | "claudeAgent",
+        enabled: boolean,
+      ) => {
+        const driver = ProviderDriverKind.make(driverName);
+        return {
+          instanceId: id,
+          driverKind: driver,
+          continuationIdentity: { driverKind: driver, continuationKey: id },
+          displayName: undefined,
+          enabled,
+          snapshot: {
+            getSnapshot: Effect.succeed<ServerProvider>({
+              instanceId: id,
+              driver,
+              enabled,
+              installed: true,
+              status: "ready",
+              availability: enabled ? "available" : "unavailable",
+              auth: { status: "authenticated" },
+              version: null,
+              checkedAt: "1970-01-01T00:00:00Z",
+              models: [
+                {
+                  slug: "model-a",
+                  name: "Model A",
+                  isCustom: false,
+                  isDefault: true,
+                  capabilities: null,
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            }),
+          } as ProviderInstance["snapshot"],
+          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+          textGeneration: {
+            generateCommitMessage: () => Effect.die("unused"),
+            generatePrContent: () => Effect.die("unused"),
+            generateBranchName: () => Effect.die("unused"),
+            generateThreadTitle: () => Effect.die("unused"),
+            generateReviewGuide: () => Effect.die("unused"),
+            generateTranscriptionPostProcessing: () => Effect.die("unused"),
+            generateStructured: (input) => {
+              calls.push(input.modelSelection);
+              return decodeJsonReply(
+                { operation: "generateStructured", outputSchema: input.outputSchema },
+                "Codex",
+                '{"ok":true}',
+              );
+            },
+          },
+        } satisfies ProviderInstance;
+      };
+
+      const instances = [
+        makeInstance(codex, "codex", true),
+        makeInstance(claude, "claudeAgent", false),
+      ];
+      const service = yield* TextGeneration.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              listInstances: Effect.succeed(instances),
+              getInstance: (id) =>
+                Effect.succeed(instances.find((candidate) => candidate.instanceId === id)),
+            }),
+            ServerSettings.layerTest({
+              defaultModelSelection: { instanceId: codex, model: "model-a" },
+            }),
+            Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+            Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+              resolveLink: () => Effect.die("unused"),
+            }),
+            ProviderInstallationGate.layer,
+          ),
+        ),
+      );
+
+      const direct = yield* service.generateStructured!({
+        cwd: "/tmp",
+        prompt: "Return ok",
+        outputSchema: schema,
+        modelSelection: { instanceId: codex, model: "model-a" },
+        operation: "classifyAutoTask",
+      });
+      expect(direct).toEqual({ ok: true });
+      expect(calls).toEqual([{ instanceId: codex, model: "model-a" }]);
+
+      const disabledErr = yield* Effect.flip(
+        service.generateStructured!({
+          cwd: "/tmp",
+          prompt: "Return ok",
+          outputSchema: schema,
+          modelSelection: { instanceId: claude, model: "model-a" },
+          operation: "classifyAutoTask",
+        }),
+      );
+      expect(disabledErr.operation).toBe("classifyAutoTask");
+      expect(disabledErr.detail).toContain("disabled");
+      expect(calls).toHaveLength(1);
     }),
 );

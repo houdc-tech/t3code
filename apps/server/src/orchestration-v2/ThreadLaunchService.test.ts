@@ -15,6 +15,10 @@ import * as AutoOrchestrationStore from "../autoOrchestration/AutoOrchestrationS
 import * as AutoStartupFallback from "../autoOrchestration/AutoStartupFallback.ts";
 import * as AutoTaskGraphWorker from "../autoOrchestration/AutoTaskGraphWorker.ts";
 import * as WorktreeIntegration from "../autoOrchestration/WorktreeIntegration.ts";
+import {
+  AutoManagedTaskForCommand,
+  RoutingDecisionForCommand,
+} from "../autoOrchestration/routingDecision.ts";
 import * as EventSink from "./EventSink.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { assert, it, vi } from "@effect/vitest";
@@ -2760,7 +2764,9 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
 it.effect.each(["complete", "repair", "stop", "restart"] as const)(
   "runs isolated Multi-Agent work with independent review (%s)",
   (scenario) => {
-    const harness = makeHarness();
+    const harness = makeHarness({
+      hasCommit: ({ refName }) => Effect.succeed(refName === "a".repeat(40)),
+    });
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2782,6 +2788,8 @@ it.effect.each(["complete", "repair", "stop", "restart"] as const)(
             Ref.update(checkedOut, (items) => [...items, input.readOnly]).pipe(
               Effect.as(input.target),
             ),
+          pinIntegrationRef: () => Effect.void,
+          clearIntegrationRef: () => Effect.void,
           publish: () => Ref.set(published, true),
         }),
         IdAllocator.layer,
@@ -4634,3 +4642,607 @@ it.effect("replays an accepted send after the project disables the instance", ()
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
 });
+
+it.live(
+  "enforces non-escalating permissions and strict baseRef resolution for auto-managed tasks",
+  () =>
+    Effect.gen(function* () {
+      yield* withLayoutProject(
+        ({ ran }) =>
+          Effect.gen(function* () {
+            const launches = yield* ThreadLaunch.ThreadLaunchService;
+            const threads = yield* ThreadManagement.ThreadManagementService;
+            const parentId = ThreadId.make("thread:auto-p0-layout-parent");
+            yield* threads.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make("cmd:auto-p0-layout-parent"),
+              threadId: parentId,
+              projectId,
+              title: "Parent",
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const rootDispatch = yield* threads
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("cmd:auto-p0-layout-root"),
+                threadId: parentId,
+                messageId: MessageId.make("msg:auto-p0-layout-root"),
+                text: "Start auto parent",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "web",
+              })
+              .pipe(
+                Effect.provideService(RoutingDecisionForCommand, {
+                  commandIds: [CommandId.make("cmd:auto-p0-layout-root")],
+                  decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+                  explicitMultiAgent: true,
+                }),
+              );
+            const rootRunEvent = rootDispatch.storedEvents.find(
+              ({ event }) => event.type === "run.created",
+            )?.event;
+            if (rootRunEvent?.type !== "run.created") {
+              assert.fail("expected root run.created");
+            }
+
+            const taskCommandId = CommandId.make("cmd:auto-p0-layout-child");
+            const childDispatch = yield* threads
+              .dispatch({
+                type: "delegated_task.request",
+                commandId: taskCommandId,
+                createdBy: "system",
+                creationSource: "server",
+                parentThreadId: parentId,
+                parentRunId: rootRunEvent.payload.id,
+                parentNodeId: rootRunEvent.payload.rootNodeId!,
+                task: "Child layout test",
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                workspaceStrategy: {
+                  type: "worktree",
+                  baseRef: "main",
+                  startFromOrigin: false,
+                },
+              })
+              .pipe(
+                Effect.provideService(AutoManagedTaskForCommand, {
+                  commandId: taskCommandId,
+                  outputSchema: { type: "object" },
+                }),
+              );
+            const childRunEvent = childDispatch.storedEvents.find(
+              ({ event }) => event.type === "run.created",
+            )?.event;
+            if (childRunEvent?.type !== "run.created") {
+              assert.fail("expected child run.created");
+            }
+            yield* launches.prepareRun({
+              commandId: taskCommandId,
+              threadId: childRunEvent.threadId,
+              runId: childRunEvent.payload.id,
+            });
+            const settled = yield* preparationSettled(childRunEvent.threadId);
+            assert.equal(settled.runs[0]?.status, "failed");
+            assert.isNull(settled.thread.worktreePath);
+            assert.equal(yield* ran, "");
+          }),
+        { hasCommit: () => Effect.succeed(true) },
+      );
+
+      let setupCalls = 0;
+      const harness = makeHarness({
+        hasCommit: ({ refName }) => Effect.succeed(refName === "main"),
+        runSetup: () =>
+          Effect.sync(() => {
+            setupCalls += 1;
+          }).pipe(Effect.as({ status: "no-script" as const })),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const parentId = ThreadId.make("thread:auto-p0-setup-parent");
+        yield* threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd:auto-p0-setup-parent"),
+          threadId: parentId,
+          projectId,
+          title: "Setup Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const rootDispatch = yield* threads
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:auto-p0-setup-root"),
+            threadId: parentId,
+            messageId: MessageId.make("msg:auto-p0-setup-root"),
+            text: "Start",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(RoutingDecisionForCommand, {
+              commandIds: [CommandId.make("cmd:auto-p0-setup-root")],
+              decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+              explicitMultiAgent: true,
+            }),
+          );
+        const rootRun = rootDispatch.storedEvents.find(
+          ({ event }) => event.type === "run.created",
+        )?.event;
+        if (rootRun?.type !== "run.created") {
+          assert.fail("expected root run.created");
+        }
+
+        const spawnAutoChild = Effect.fnUntraced(function* (id: string, baseRef: string) {
+          const cmd = CommandId.make(`cmd:auto-p0-${id}`);
+          const child = yield* threads
+            .dispatch({
+              type: "delegated_task.request",
+              commandId: cmd,
+              createdBy: "system",
+              creationSource: "server",
+              parentThreadId: parentId,
+              parentRunId: rootRun.payload.id,
+              parentNodeId: rootRun.payload.rootNodeId!,
+              task: `Task ${id}`,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspaceStrategy: {
+                type: "worktree",
+                baseRef,
+                startFromOrigin: false,
+              },
+            })
+            .pipe(
+              Effect.provideService(AutoManagedTaskForCommand, {
+                commandId: cmd,
+                outputSchema: { type: "object" },
+              }),
+            );
+          const created = child.storedEvents.find(
+            ({ event }) => event.type === "run.created",
+          )?.event;
+          if (created?.type !== "run.created") {
+            assert.fail(`expected child run.created for ${id}`);
+          }
+          yield* launches.prepareRun({
+            commandId: cmd,
+            threadId: created.threadId,
+            runId: created.payload.id,
+          });
+          return yield* preparationSettled(created.threadId);
+        });
+
+        const validChild = yield* spawnAutoChild("valid", "main");
+        assert.isNotNull(validChild.thread.worktreePath);
+        assert.equal(setupCalls, 0);
+
+        const missingBaseChild = yield* spawnAutoChild("missing-base", "missing-commit");
+        assert.equal(missingBaseChild.runs[0]?.status, "failed");
+        assert.isNull(missingBaseChild.thread.worktreePath);
+        assert.equal(harness.createWorktree.mock.calls.length, 1);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
+
+it.effect("prevents Stop from cancelling a reserved publish and resumes publishing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-auto-publish-race-" });
+    const harness = makeHarness();
+    const published = yield* Ref.make<
+      ReadonlyArray<{
+        readonly repository: string;
+        readonly branch: string;
+        readonly commit: string;
+      }>
+    >([]);
+    const clearedRefs = yield* Ref.make<ReadonlyArray<string>>([]);
+    const storeLayer = AutoOrchestrationStore.layerDatabase(path.join(directory, "graph.sqlite"));
+    const dependencies = Layer.mergeAll(
+      ProjectionStore.layer,
+      NodeCrypto.layer,
+      storeLayer,
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
+      }),
+      Layer.mock(TextGenerators.TextGenerators)({}),
+      Layer.succeed(WorktreeIntegration.WorktreeIntegration, {
+        integrate: (input) => Effect.succeed(input.target),
+        pinIntegrationRef: () => Effect.void,
+        clearIntegrationRef: (input) =>
+          Ref.update(clearedRefs, (items) => [...items, input.refName]),
+        publish: (input) => Ref.update(published, (items) => [...items, input]),
+      }),
+      IdAllocator.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-pub-race-" }).pipe(
+        Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
+    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    const router = AutoRouter.AutoRouter.of({
+      select: (input) =>
+        Effect.succeed({
+          modelSelection,
+          decision: {
+            taskType: input.workerTaskType ?? "code_edit",
+            reason: "current_model",
+            ...(input.preference === "multi-agent" ? { mode: "multi-agent" as const } : {}),
+          },
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const store = yield* AutoOrchestrationStore.AutoOrchestrationStore;
+      const testScope = yield* Scope.Scope;
+
+      const threadId = ThreadId.make("thread:reserve-stop");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd:reserve-create"),
+        threadId,
+        projectId,
+        title: "Reserve stop",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const rootDispatch = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:reserve-msg"),
+          threadId,
+          messageId: MessageId.make("msg:reserve-msg"),
+          text: "Do reserved multi work",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(RoutingDecisionForCommand, {
+            commandIds: [CommandId.make("cmd:reserve-msg")],
+            decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+            explicitMultiAgent: true,
+          }),
+        );
+      const run1 = rootDispatch.storedEvents.find(
+        ({ event }) => event.type === "run.created",
+      )?.event;
+      if (run1?.type !== "run.created") {
+        assert.fail("expected root run1");
+      }
+
+      yield* orchestrator.dispatch({
+        type: "auto-graph.report",
+        commandId: CommandId.make("cmd:reserve-publish"),
+        threadId,
+        runId: run1.payload.id,
+        reservePublish: { branch: "t3-auto/reserved", commit: "a".repeat(40) },
+        summary: "",
+      });
+      yield* threads.interruptThread({
+        projectId,
+        threadId,
+        runId: run1.payload.id,
+        commandId: CommandId.make("cmd:reserve-interrupt"),
+        reason: "Stop during publish",
+      });
+      const stillStarting = yield* projections.getRun(threadId, run1.payload.id);
+      assert.equal(stillStarting?.status, "starting");
+      assert.deepEqual(stillStarting?.autoPublishReserved, {
+        branch: "t3-auto/reserved",
+        commit: "a".repeat(40),
+      });
+      yield* orchestrator.dispatch({
+        type: "auto-graph.report",
+        commandId: CommandId.make("cmd:reserve-finish"),
+        threadId,
+        runId: run1.payload.id,
+        status: "completed",
+        summary: "Published branch",
+      });
+      assert.equal((yield* projections.getRun(threadId, run1.payload.id))?.status, "completed");
+
+      const resumeThreadId = ThreadId.make("thread:resume-publishing");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd:resume-create"),
+        threadId: resumeThreadId,
+        projectId,
+        title: "Resume publishing",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const resumeDispatch = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:resume-msg"),
+          threadId: resumeThreadId,
+          messageId: MessageId.make("msg:resume-msg"),
+          text: "Resume publish",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(RoutingDecisionForCommand, {
+            commandIds: [CommandId.make("cmd:resume-msg")],
+            decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+            explicitMultiAgent: true,
+          }),
+        );
+      const run2 = resumeDispatch.storedEvents.find(
+        ({ event }) => event.type === "run.created",
+      )?.event;
+      if (run2?.type !== "run.created") {
+        assert.fail("expected root run2");
+      }
+      yield* orchestrator.dispatch({
+        type: "auto-graph.report",
+        commandId: CommandId.make("cmd:resume-reserve"),
+        threadId: resumeThreadId,
+        runId: run2.payload.id,
+        reservePublish: { branch: "t3-auto/resumed", commit: "b".repeat(40) },
+        summary: "",
+      });
+      assert.isTrue(
+        yield* store.saveGraph({
+          runId: run2.payload.id,
+          threadId: resumeThreadId,
+          revision: 0,
+          startedAtMs: 1,
+          phase: "publishing",
+          integrationCommit: "b".repeat(40),
+          pendingPublish: { branch: "t3-auto/resumed", commit: "b".repeat(40) },
+          tasks: [{ id: "t1", status: "completed" }],
+        }),
+      );
+
+      const workerScope = yield* Scope.fork(testScope);
+      yield* Layer.buildWithScope(Layer.fresh(AutoTaskGraphWorker.layer), workerScope);
+
+      const waited = yield* threads.waitForThread({
+        projectId,
+        threadId: resumeThreadId,
+        runId: run2.payload.id,
+        timeoutMs: 5_000,
+      });
+      assert.isFalse(waited.timedOut);
+      assert.equal(waited.run?.status, "completed");
+      assert.deepEqual(yield* Ref.get(published), [
+        { repository: "/repo", branch: "t3-auto/resumed", commit: "b".repeat(40) },
+      ]);
+      assert.lengthOf(yield* Ref.get(clearedRefs), 1);
+      const savedGraph = yield* store.loadGraph(run2.payload.id);
+      assert.equal(savedGraph?.phase, "completed");
+      assert.isUndefined(savedGraph?.pendingPublish);
+    }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reconciles settled root auto graphs and stops lingering children on startup", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-auto-reconcile-" });
+    const harness = makeHarness({
+      hasCommit: ({ refName }) => Effect.succeed(refName === "main"),
+    });
+    const clearedRefs = yield* Ref.make<ReadonlyArray<string>>([]);
+    const reconciled = yield* Deferred.make<void>();
+    const baseStoreLayer = AutoOrchestrationStore.layerDatabase(
+      path.join(directory, "graph.sqlite"),
+    );
+    const wrappedStoreLayer = Layer.effect(
+      AutoOrchestrationStore.AutoOrchestrationStore,
+      Effect.gen(function* () {
+        const inner = yield* AutoOrchestrationStore.AutoOrchestrationStore;
+        return {
+          ...inner,
+          saveGraph: (snapshot) =>
+            inner
+              .saveGraph(snapshot)
+              .pipe(
+                Effect.tap((saved) =>
+                  saved && snapshot.phase === "cancelled"
+                    ? Deferred.succeed(reconciled, undefined).pipe(Effect.ignore)
+                    : Effect.void,
+                ),
+              ),
+        };
+      }),
+    ).pipe(Layer.provide(baseStoreLayer));
+
+    const dependencies = Layer.mergeAll(
+      ProjectionStore.layer,
+      NodeCrypto.layer,
+      wrappedStoreLayer,
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        resolveCommit: () => Effect.succeed({ commitSha: "c".repeat(40) }),
+      }),
+      Layer.mock(TextGenerators.TextGenerators)({}),
+      Layer.succeed(WorktreeIntegration.WorktreeIntegration, {
+        integrate: (input) => Effect.succeed(input.target),
+        pinIntegrationRef: () => Effect.void,
+        clearIntegrationRef: (input) =>
+          Ref.update(clearedRefs, (items) => [...items, input.refName]),
+        publish: () => Effect.void,
+      }),
+      IdAllocator.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-reconcile-cfg-" }).pipe(
+        Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
+    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    const router = AutoRouter.AutoRouter.of({
+      select: (input) =>
+        Effect.succeed({
+          modelSelection,
+          decision: {
+            taskType: input.workerTaskType ?? "code_edit",
+            reason: "current_model",
+            ...(input.preference === "multi-agent" ? { mode: "multi-agent" as const } : {}),
+          },
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const store = yield* AutoOrchestrationStore.AutoOrchestrationStore;
+      const testScope = yield* Scope.Scope;
+
+      const rootThreadId = ThreadId.make("thread:reconcile-root");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd:reconcile-root-create"),
+        threadId: rootThreadId,
+        projectId,
+        title: "Reconcile root",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const rootDispatch = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("cmd:reconcile-root-msg"),
+          threadId: rootThreadId,
+          messageId: MessageId.make("msg:reconcile-root-msg"),
+          text: "Orphan recovery",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(RoutingDecisionForCommand, {
+            commandIds: [CommandId.make("cmd:reconcile-root-msg")],
+            decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+            explicitMultiAgent: true,
+          }),
+        );
+      const rootRun = rootDispatch.storedEvents.find(
+        ({ event }) => event.type === "run.created",
+      )?.event;
+      if (rootRun?.type !== "run.created") {
+        assert.fail("expected rootRun");
+      }
+
+      const childCmd = CommandId.make("cmd:reconcile-child");
+      const childDispatch = yield* orchestrator
+        .dispatch({
+          type: "delegated_task.request",
+          commandId: childCmd,
+          createdBy: "system",
+          creationSource: "server",
+          parentThreadId: rootThreadId,
+          parentRunId: rootRun.payload.id,
+          parentNodeId: rootRun.payload.rootNodeId!,
+          task: "Lingering child",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: false },
+        })
+        .pipe(
+          Effect.provideService(AutoManagedTaskForCommand, {
+            commandId: childCmd,
+            outputSchema: { type: "object" },
+          }),
+        );
+      const childRun = childDispatch.storedEvents.find(
+        ({ event }) => event.type === "run.created",
+      )?.event;
+      if (childRun?.type !== "run.created") {
+        assert.fail("expected childRun");
+      }
+      yield* launches.prepareRun({
+        commandId: childCmd,
+        threadId: childRun.threadId,
+        runId: childRun.payload.id,
+      });
+      yield* preparationSettled(childRun.threadId);
+
+      yield* threads.interruptThread({
+        projectId,
+        threadId: rootThreadId,
+        runId: rootRun.payload.id,
+        commandId: CommandId.make("cmd:reconcile-root-stop"),
+        reason: "Root cancelled before graph settled",
+      });
+      assert.include(
+        ["cancelled", "interrupted"],
+        (yield* projections.getRun(rootThreadId, rootRun.payload.id))?.status,
+      );
+
+      assert.isTrue(
+        yield* store.saveGraph({
+          runId: rootRun.payload.id,
+          threadId: rootThreadId,
+          revision: 0,
+          startedAtMs: 1,
+          phase: "running",
+          integrationCommit: "c".repeat(40),
+          tasks: [
+            {
+              id: "t1",
+              status: "running",
+              threadId: childRun.threadId,
+              runId: childRun.payload.id,
+            },
+          ],
+        }),
+      );
+
+      const workerScope = yield* Scope.fork(testScope);
+      yield* Layer.buildWithScope(Layer.fresh(AutoTaskGraphWorker.layer), workerScope);
+
+      yield* Deferred.await(reconciled);
+      const settledGraph = yield* store.loadGraph(rootRun.payload.id);
+      assert.equal(settledGraph?.phase, "cancelled");
+      assert.equal(settledGraph?.tasks[0]?.status, "cancelled");
+      assert.lengthOf(yield* Ref.get(clearedRefs), 1);
+
+      const childAfter = yield* projections.getRun(childRun.threadId, childRun.payload.id);
+      assert.include(["cancelled", "interrupted"], childAfter?.status);
+    }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

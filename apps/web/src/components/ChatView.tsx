@@ -1361,7 +1361,9 @@ export default function ChatView(props: ChatViewProps) {
     activeProject && serverConfig?.environment.capabilities.autoRouting === true
       ? autoRoutingSettingsForProject(serverConfig.settings, activeProject.id)
       : undefined;
-  const supportsMultiAgent = serverConfig?.environment.capabilities.multiAgentRouting === true;
+  const supportsMultiAgent =
+    serverConfig?.environment.capabilities.multiAgentRouting === true &&
+    (activeProject?.trackedFolders?.length ?? 0) === 0;
   const configuredExecutionMode =
     autoSettings?.enabled !== true
       ? undefined

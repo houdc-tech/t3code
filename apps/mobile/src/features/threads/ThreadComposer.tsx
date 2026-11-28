@@ -381,7 +381,8 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       ? autoRoutingSettingsForProject(props.serverConfig.settings, props.selectedThread.projectId)
       : undefined;
   const supportsMultiAgent =
-    props.serverConfig?.environment.capabilities.multiAgentRouting === true;
+    props.serverConfig?.environment.capabilities.multiAgentRouting === true &&
+    (project?.trackedFolders?.length ?? 0) === 0;
   const configuredExecutionMode =
     autoSettings?.enabled !== true
       ? undefined

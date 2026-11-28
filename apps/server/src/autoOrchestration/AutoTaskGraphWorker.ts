@@ -20,6 +20,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -64,6 +65,13 @@ class GraphStopped extends Schema.TaggedError<GraphStopped>()("GraphStopped", {
 const active = (run: OrchestrationV2Run | undefined): run is OrchestrationV2Run =>
   run?.status === "starting" && run.autoRouting?.mode === "multi-agent";
 
+const withoutPendingPublish = (
+  snapshot: AutoGraphSnapshot,
+): Omit<AutoGraphSnapshot, "pendingPublish"> => {
+  const { pendingPublish: _omitted, ...rest } = snapshot;
+  return rest;
+};
+
 const make = Effect.gen(function* () {
   const store = yield* AutoOrchestrationStore.AutoOrchestrationStore;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -78,6 +86,28 @@ const make = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const digest = yield* Digest.Digest;
   const jobs = yield* FiberMap.make<RunId, void>();
+
+  const isTerminalRunStatus = (status: OrchestrationV2Run["status"]) =>
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "interrupted";
+
+  const integrationInfoFor = (runId: RunId) =>
+    digest.digest(Digest.sha256, new TextEncoder().encode(runId)).pipe(
+      Effect.map((hash) => {
+        const runHash = Hex.encode(hash).slice(0, 24);
+        return {
+          branch: `t3-auto/${runHash}`,
+          refName: `refs/t3/auto-graph/${runHash}/integration`,
+        };
+      }),
+    );
+
+  const clearRef = (repository: string | undefined, refName: string) =>
+    repository === undefined
+      ? Effect.void
+      : merger.clearIntegrationRef({ repository, refName }).pipe(Effect.ignore);
 
   const finish = Effect.fn("AutoTaskGraphWorker.finish")(function* (graph: AutoGraphSnapshot) {
     const status =
@@ -108,6 +138,173 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const stopWorkers = Effect.fn("AutoTaskGraphWorker.stopWorkers")(function* (
+    projectId: ProjectId,
+    initialGraph: AutoGraphSnapshot,
+  ) {
+    let current = initialGraph;
+    const hasActiveTasks = current.tasks.some(
+      (task) => task.status === "running" || task.status === "cancelling",
+    );
+    if (!hasActiveTasks) {
+      return { snapshot: current, warning: undefined as string | undefined };
+    }
+    const savedCancelling: AutoGraphSnapshot = {
+      ...current,
+      phase: "cancelling",
+      tasks: current.tasks.map((task) =>
+        task.status === "running" ? { ...task, status: "cancelling" as const } : task,
+      ),
+      revision: current.revision + 1,
+    };
+    if (yield* store.saveGraph(savedCancelling).pipe(Effect.orElseSucceed(() => false))) {
+      current = savedCancelling;
+    } else {
+      const reloaded = yield* store
+        .loadGraph(current.runId)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (reloaded !== undefined) {
+        current = reloaded;
+      }
+    }
+
+    const resolved = yield* Effect.forEach(
+      current.tasks.filter((task) => task.status === "running" || task.status === "cancelling"),
+      (task) =>
+        Effect.gen(function* () {
+          const threadId = task.threadId;
+          if (threadId === undefined) {
+            return {
+              taskId: task.id,
+              status: "cancelled" as const,
+              runId: task.runId,
+              warning: undefined as string | undefined,
+            };
+          }
+          let targetRunId = task.runId;
+          if (targetRunId === undefined) {
+            const shellResult = yield* threads.getThreadShell(threadId).pipe(Effect.result);
+            if (shellResult._tag === "Failure") {
+              return {
+                taskId: task.id,
+                status: "cancelling" as const,
+                runId: undefined,
+                warning: `Task ${task.id} stop could not read child thread: ${shellResult.failure.message}`,
+              };
+            }
+            if (shellResult.success === null) {
+              return {
+                taskId: task.id,
+                status: "cancelled" as const,
+                runId: undefined,
+                warning: undefined as string | undefined,
+              };
+            }
+            const childRecords = yield* threads
+              .getThreadRecords(threadId, ["runs"])
+              .pipe(Effect.result);
+            if (childRecords._tag === "Failure") {
+              return {
+                taskId: task.id,
+                status: "cancelling" as const,
+                runId: undefined,
+                warning: `Task ${task.id} stop could not read child runs: ${childRecords.failure.message}`,
+              };
+            }
+            targetRunId = childRecords.success.runs.findLast(
+              (candidate) => candidate.autoManagedTask === true,
+            )?.id;
+            if (targetRunId === undefined) {
+              return {
+                taskId: task.id,
+                status: "cancelled" as const,
+                runId: undefined,
+                warning: undefined as string | undefined,
+              };
+            }
+          }
+
+          const interruptResult = yield* threads
+            .interruptThread({
+              projectId,
+              threadId,
+              runId: targetRunId,
+              commandId: CommandId.make(`command:auto-task-stop:${current.runId}:${task.id}`),
+              reason: "Auto Orchestration stopped",
+            })
+            .pipe(Effect.result);
+          const waitResult = yield* threads
+            .waitForThread({
+              projectId,
+              threadId,
+              runId: targetRunId,
+              timeoutMs: 5_000,
+            })
+            .pipe(Effect.result);
+
+          const confirmedTerminal =
+            waitResult._tag === "Success" &&
+            !waitResult.success.timedOut &&
+            waitResult.success.run !== undefined &&
+            waitResult.success.run !== null &&
+            isTerminalRunStatus(waitResult.success.run.status);
+          if (confirmedTerminal) {
+            return {
+              taskId: task.id,
+              status: "cancelled" as const,
+              runId: targetRunId,
+              warning: undefined as string | undefined,
+            };
+          }
+          const reason =
+            waitResult._tag === "Failure"
+              ? waitResult.failure.message
+              : waitResult.success.timedOut
+                ? "timed out waiting 5s for child run to settle"
+                : interruptResult._tag === "Failure"
+                  ? interruptResult.failure.message
+                  : `child run remained ${waitResult.success.run?.status ?? "unknown"}`;
+          return {
+            taskId: task.id,
+            status: "cancelling" as const,
+            runId: targetRunId,
+            warning: `Task ${task.id} (${reason})`,
+          };
+        }),
+      { concurrency: 4 },
+    );
+
+    const byId = new Map(resolved.map((entry) => [entry.taskId, entry]));
+    const nextTasks = current.tasks.map((task) => {
+      const outcome = byId.get(task.id);
+      if (outcome === undefined) return task;
+      return {
+        ...task,
+        status: outcome.status,
+        ...(outcome.runId === undefined ? {} : { runId: outcome.runId }),
+      };
+    });
+    const warnings = resolved
+      .map((entry) => entry.warning)
+      .filter((entry): entry is string => entry !== undefined);
+    const warning =
+      warnings.length === 0
+        ? undefined
+        : `Some worker tasks did not confirm termination: ${warnings.join("; ")}.`;
+    const finalSnapshot: AutoGraphSnapshot = {
+      ...current,
+      tasks: nextTasks,
+      revision: current.revision + 1,
+    };
+    const savedFinal = yield* store
+      .saveGraph(finalSnapshot)
+      .pipe(Effect.orElseSucceed(() => false));
+    return {
+      snapshot: savedFinal ? finalSnapshot : { ...current, tasks: nextTasks },
+      warning,
+    };
+  });
+
   const execute = Effect.fn("AutoTaskGraphWorker.execute")(function* (root: OrchestrationV2Run) {
     const records = yield* threads.getThreadRecords(root.threadId, ["runs", "messages"], {
       runIds: [root.id],
@@ -119,10 +316,13 @@ const make = Effect.gen(function* () {
     const thread = records.thread;
     const request = records.messages.find((message) => message.id === run.userMessageId);
     const project = yield* projects.getById(thread.projectId);
+    const projectRoot = Option.getOrNull(project)?.workspaceRoot;
+    const integration = yield* integrationInfoFor(run.id);
     const current = yield* settings.getSettings;
     const effective = resolveProjectSettings(current, thread.projectId, Option.getOrNull(project))
       .settings.autoOrchestration;
-    let graph: AutoGraphSnapshot = (yield* store.loadGraph(run.id)) ?? {
+    const storedGraph = yield* store.loadGraph(run.id);
+    let graph: AutoGraphSnapshot = storedGraph ?? {
       runId: run.id,
       threadId: run.threadId,
       startedAtMs: yield* Clock.currentTimeMillis,
@@ -131,43 +331,165 @@ const make = Effect.gen(function* () {
       tasks: [],
     };
     const initial = graph;
-    if (graph.phase !== "planning" && graph.phase !== "running") return yield* finish(graph);
-    const save = Effect.fn("AutoTaskGraphWorker.save")(function* (
-      patch: Partial<AutoGraphSnapshot>,
-    ) {
-      const updated = { ...graph, ...patch, revision: graph.revision + 1 };
-      if (!(yield* store.saveGraph(updated)))
-        return yield* new GraphStopped({
-          phase: "failed",
-          detail: "The graph changed while it was running.",
-        });
-      graph = updated;
-    });
-    const stopWorkers = (projectId: ProjectId) =>
-      Effect.forEach(
-        graph.tasks.filter((task) => task.status === "running"),
-        (task) =>
-          task.threadId === undefined
-            ? Effect.void
-            : threads
-                .interruptThread({
-                  projectId,
-                  threadId: task.threadId,
-                  ...(task.runId === undefined ? {} : { runId: task.runId }),
-                  commandId: CommandId.make(`command:auto-task-stop:${run.id}:${task.id}`),
-                  reason: "Auto Orchestration stopped",
-                })
-                .pipe(Effect.ignore),
-        { discard: true, concurrency: 4 },
-      );
-
     if (!store.durable)
       return yield* finish({
         ...graph,
         phase: "failed",
         detail: "Multi-Agent needs durable local storage.",
       });
-    if (graph.revision === 0) yield* store.saveGraph(graph);
+    if (storedGraph === undefined && !(yield* store.saveGraph(graph)))
+      return yield* finish({
+        ...graph,
+        phase: "failed",
+        detail: "The graph could not initialize its durable state.",
+      });
+
+    const saveLock = yield* Semaphore.make(1);
+    const patchTask = (
+      current: AutoGraphSnapshot,
+      taskId: string,
+      patch: Partial<AutoGraphSnapshot["tasks"][number]>,
+    ) => current.tasks.map((step) => (step.id === taskId ? { ...step, ...patch } : step));
+    const save = Effect.fn("AutoTaskGraphWorker.save")(function* (
+      patch:
+        | Partial<AutoGraphSnapshot>
+        | ((current: AutoGraphSnapshot) => Partial<AutoGraphSnapshot>),
+      options?: { readonly clearPendingPublish?: boolean },
+    ) {
+      return yield* saveLock.withPermits(1)(
+        Effect.gen(function* () {
+          const nextPatch = typeof patch === "function" ? patch(graph) : patch;
+          const base = options?.clearPendingPublish === true ? withoutPendingPublish(graph) : graph;
+          const updated: AutoGraphSnapshot = {
+            ...base,
+            ...nextPatch,
+            revision: graph.revision + 1,
+          };
+          if (!(yield* store.saveGraph(updated)))
+            return yield* new GraphStopped({
+              phase: "failed",
+              detail: "The graph changed while it was running.",
+            });
+          graph = updated;
+          return updated;
+        }),
+      );
+    });
+    const pinRef = (repository: string, commit: string) =>
+      merger.pinIntegrationRef({ repository, refName: integration.refName, commit }).pipe(
+        Effect.mapError(
+          (failure) =>
+            new GraphStopped({
+              phase: "failed",
+              detail: failure.message,
+            }),
+        ),
+      );
+    const performPublish = Effect.fn("AutoTaskGraphWorker.performPublish")(function* (
+      repository: string,
+      target: { readonly branch: string; readonly commit: string },
+    ) {
+      if (
+        graph.phase !== "publishing" ||
+        graph.pendingPublish?.branch !== target.branch ||
+        graph.pendingPublish?.commit !== target.commit
+      ) {
+        yield* save({
+          phase: "publishing",
+          pendingPublish: target,
+        });
+      }
+      yield* merger.publish({
+        repository,
+        branch: target.branch,
+        commit: target.commit,
+      });
+      yield* save(
+        {
+          phase: "completed",
+          integrationBranch: target.branch,
+        },
+        { clearPendingPublish: true },
+      );
+      yield* clearRef(repository, integration.refName);
+    });
+
+    if (
+      graph.phase === "completed" ||
+      graph.phase === "failed" ||
+      graph.phase === "blocked" ||
+      graph.phase === "cancelled"
+    ) {
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
+    if (graph.phase === "cancelling") {
+      const stopped = yield* stopWorkers(thread.projectId, graph);
+      graph = stopped.snapshot;
+      const detail = [graph.detail ?? "Multi-Agent work was stopped.", stopped.warning]
+        .filter((entry): entry is string => entry !== undefined)
+        .join(" ");
+      yield* save(
+        (current) => ({
+          phase: "cancelled",
+          detail,
+          tasks: current.tasks.map((step) =>
+            step.status === "pending" ? { ...step, status: "cancelled" } : step,
+          ),
+        }),
+        { clearPendingPublish: true },
+      ).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
+    if (
+      (graph.phase === "publishing" && graph.pendingPublish !== undefined) ||
+      run.autoPublishReserved !== undefined
+    ) {
+      const targetPublish = run.autoPublishReserved ?? graph.pendingPublish;
+      if (projectRoot === undefined || targetPublish === undefined) {
+        yield* save(
+          {
+            phase: "failed",
+            detail: "The project or task is no longer available.",
+          },
+          { clearPendingPublish: true },
+        ).pipe(Effect.ignore);
+        yield* clearRef(projectRoot, integration.refName);
+        return yield* finish(graph);
+      }
+      const publishResult = yield* performPublish(projectRoot, targetPublish).pipe(Effect.result);
+      if (publishResult._tag === "Failure") {
+        const detail =
+          publishResult.failure._tag === "GraphStopped"
+            ? publishResult.failure.detail
+            : publishResult.failure.message;
+        yield* save(
+          {
+            phase: "failed",
+            detail,
+          },
+          { clearPendingPublish: true },
+        ).pipe(Effect.ignore);
+        yield* clearRef(projectRoot, integration.refName);
+      }
+      return yield* finish(graph);
+    }
+
+    if (graph.phase === "publishing") {
+      yield* save(
+        {
+          phase: "failed",
+          detail: "The orchestration publish state was incomplete.",
+        },
+        { clearPendingPublish: true },
+      ).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
     const deadline = initial.startedAtMs + effective.delegation.maxWallClockSeconds * 1_000;
 
     const work = Effect.gen(function* () {
@@ -220,12 +542,15 @@ const make = Effect.gen(function* () {
             phase: "failed",
             detail: "No plan fits the task and review budget.",
           });
+        yield* pinRef(projectRoot, base.commitSha);
         yield* save({
           phase: "running",
           plan,
           integrationCommit: base.commitSha,
           tasks: plan.tasks.map((task) => ({ id: task.id, status: "pending" })),
         });
+      } else {
+        yield* pinRef(projectRoot, graph.integrationCommit);
       }
       let plan = graph.plan!;
       yield* orchestrator.dispatch({
@@ -241,8 +566,6 @@ const make = Effect.gen(function* () {
           .join("\n")
           .slice(0, 8_000),
       });
-      const setTask = (taskId: string, patch: Partial<AutoGraphSnapshot["tasks"][number]>) =>
-        graph.tasks.map((step) => (step.id === taskId ? { ...step, ...patch } : step));
 
       while (graph.tasks.some((task) => task.status !== "completed")) {
         const time = yield* Clock.currentTimeMillis;
@@ -267,7 +590,7 @@ const make = Effect.gen(function* () {
               });
         if (batch.length === 0)
           return yield* new GraphStopped({ phase: "failed", detail: "No task is ready to run." });
-        const integration = graph.integrationCommit!;
+        const integrationCommit = graph.integrationCommit!;
         for (const spec of batch) {
           const existing = graph.tasks.find((task) => task.id === spec.id)!;
           if (existing.status === "running") continue;
@@ -301,17 +624,17 @@ const make = Effect.gen(function* () {
               phase: "failed",
               detail: "No eligible worker was selected.",
             });
-          yield* save({
-            tasks: setTask(spec.id, {
+          yield* save((current) => ({
+            tasks: patchTask(current, spec.id, {
               status: "running",
               startedAtMs: time,
-              assignedBase: integration,
+              assignedBase: integrationCommit,
               selection: selected.modelSelection,
               threadId: ids.derive.delegatedTaskThread({
                 commandId: taskCommandId(run.id, spec.id),
               }),
             }),
-          });
+          }));
         }
 
         const results = yield* Effect.forEach(
@@ -381,16 +704,32 @@ const make = Effect.gen(function* () {
               const started = launch.storedEvents.find(
                 ({ event }) => event.type === "run.created" && event.threadId === step.threadId,
               )?.event;
-              if (started?.type !== "run.created")
+              let childRun = started?.type === "run.created" ? started.payload : undefined;
+              if (childRun === undefined) {
+                const childRecords = yield* threads.getThreadRecords(step.threadId, ["runs"]);
+                childRun =
+                  (step.runId === undefined
+                    ? undefined
+                    : childRecords.runs.find((candidate) => candidate.id === step.runId)) ??
+                  childRecords.runs.findLast((candidate) => candidate.autoManagedTask === true);
+              }
+              if (childRun === undefined)
                 return yield* new GraphStopped({
                   phase: "failed",
                   detail: `Task ${spec.id} did not get its own run.`,
                 });
-              yield* launches.prepareRun({
-                commandId,
-                threadId: step.threadId,
-                runId: started.payload.id,
-              });
+              if (step.runId !== childRun.id) {
+                yield* save((current) => ({
+                  tasks: patchTask(current, spec.id, { runId: childRun.id }),
+                }));
+              }
+              if (childRun.status === "preparing") {
+                yield* launches.prepareRun({
+                  commandId,
+                  threadId: step.threadId,
+                  runId: childRun.id,
+                });
+              }
               const timeoutMs =
                 Math.min(
                   deadline,
@@ -404,7 +743,7 @@ const make = Effect.gen(function* () {
               const result = yield* threads.waitForThread({
                 projectId: thread.projectId,
                 threadId: step.threadId,
-                runId: started.payload.id,
+                runId: childRun.id,
                 timeoutMs,
                 untilDelegatedWorkSettled: true,
               });
@@ -420,9 +759,9 @@ const make = Effect.gen(function* () {
               const child = yield* threads.getThreadShell(step.threadId);
               return {
                 spec,
-                runId: started.payload.id,
+                runId: childRun.id,
                 output: Option.getOrUndefined(output),
-                worktree: child?.latestRunId === started.payload.id ? child.worktreePath : null,
+                worktree: child?.latestRunId === childRun.id ? child.worktreePath : null,
                 assignedBase: step.assignedBase,
               };
             }),
@@ -449,29 +788,29 @@ const make = Effect.gen(function* () {
               const added = repair.tasks.filter(
                 (task) => !plan.tasks.some((old) => old.id === task.id),
               );
-              yield* save({
+              yield* save((current) => ({
                 plan: repair,
                 tasks: [
-                  ...setTask(spec.id, {
+                  ...patchTask(current, spec.id, {
                     status: "completed",
                     runId: result.runId,
                     result: `Review found blockers: ${output.summary}`.slice(0, 2_000),
                   }),
                   ...added.map((task) => ({ id: task.id, status: "pending" as const })),
                 ],
-              });
+              }));
               plan = repair;
               continue;
             }
           }
           if (output?.passed !== true || worktree === null) {
-            yield* save({
-              tasks: setTask(spec.id, {
+            yield* save((current) => ({
+              tasks: patchTask(current, spec.id, {
                 status: "failed",
                 runId: result.runId,
                 ...(output === undefined ? {} : { result: output.summary }),
               }),
-            });
+            }));
             return yield* new GraphStopped({
               phase: "failed",
               detail: `Task ${spec.id} did not pass verification.`,
@@ -490,25 +829,22 @@ const make = Effect.gen(function* () {
                 (failure) => new GraphStopped({ phase: "blocked", detail: failure.message }),
               ),
             );
-          yield* save({
+          yield* pinRef(projectRoot, commit);
+          yield* save((current) => ({
             integrationCommit: commit,
-            tasks: setTask(spec.id, {
+            tasks: patchTask(current, spec.id, {
               status: "completed",
               runId: result.runId,
               result: output.summary,
             }),
-          });
+          }));
         }
       }
-      if (
-        plan.tasks.some((spec) => spec.kind === "implementation") &&
-        graph.integrationCommit !== undefined
-      ) {
-        const hash = yield* digest.digest(Digest.sha256, new TextEncoder().encode(run.id));
-        const branch = `t3-auto/${Hex.encode(hash).slice(0, 24)}`;
-        yield* merger.publish({ repository: projectRoot, branch, commit: graph.integrationCommit });
-        yield* save({ integrationBranch: branch });
-      }
+      return {
+        needsPublish:
+          plan.tasks.some((spec) => spec.kind === "implementation") &&
+          graph.integrationCommit !== undefined,
+      };
     });
 
     const stop = Effect.gen(function* () {
@@ -528,25 +864,178 @@ const make = Effect.gen(function* () {
     const result = yield* Effect.result(Effect.raceFirst(work, stop));
     if (result._tag === "Failure") {
       const failure = result.failure;
-      yield* stopWorkers(thread.projectId);
-      yield* save({
-        phase: failure._tag === "GraphStopped" ? failure.phase : "failed",
-        detail:
-          failure._tag === "GraphStopped"
-            ? failure.detail
-            : failure._tag === "AutoRoutingError"
-              ? failure.message
-              : "The graph could not complete. Worker checkouts were kept for inspection.",
-        tasks: graph.tasks.map((step) =>
-          step.status === "running" || step.status === "pending"
-            ? { ...step, status: "cancelled" }
-            : step,
-        ),
-      });
-    } else {
-      yield* save({ phase: "completed" });
+      const stopped = yield* stopWorkers(thread.projectId, graph);
+      graph = stopped.snapshot;
+      const baseDetail =
+        failure._tag === "GraphStopped"
+          ? failure.detail
+          : failure._tag === "AutoRoutingError"
+            ? failure.message
+            : "The graph could not complete. Worker checkouts were kept for inspection.";
+      const detail =
+        stopped.warning === undefined ? baseDetail : `${baseDetail} ${stopped.warning}`;
+      yield* save(
+        (current) => ({
+          phase: failure._tag === "GraphStopped" ? failure.phase : "failed",
+          detail,
+          tasks: current.tasks.map((step) =>
+            step.status === "pending" ? { ...step, status: "cancelled" } : step,
+          ),
+        }),
+        { clearPendingPublish: true },
+      ).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
+    if (
+      !result.success.needsPublish ||
+      graph.integrationCommit === undefined ||
+      projectRoot === undefined
+    ) {
+      yield* save({ phase: "completed" }).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
+    const publishTarget = {
+      branch: integration.branch,
+      commit: graph.integrationCommit,
+    };
+    yield* orchestrator.dispatch({
+      type: "auto-graph.report",
+      commandId: CommandId.make(`command:auto-graph-reserve:${run.id}`),
+      threadId: graph.threadId,
+      runId: graph.runId,
+      reservePublish: publishTarget,
+      summary: "",
+    });
+    const reservedRun = yield* projections.getRun(run.threadId, run.id);
+    if (reservedRun?.autoPublishReserved === undefined || reservedRun.status !== "starting") {
+      yield* save(
+        {
+          phase: "cancelled",
+          detail: "The root turn stopped before publishing changes.",
+        },
+        { clearPendingPublish: true },
+      ).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
+      return yield* finish(graph);
+    }
+
+    const publishResult = yield* performPublish(projectRoot, reservedRun.autoPublishReserved).pipe(
+      Effect.result,
+    );
+    if (publishResult._tag === "Failure") {
+      const detail =
+        publishResult.failure._tag === "GraphStopped"
+          ? publishResult.failure.detail
+          : publishResult.failure.message;
+      yield* save(
+        {
+          phase: "failed",
+          detail,
+        },
+        { clearPendingPublish: true },
+      ).pipe(Effect.ignore);
+      yield* clearRef(projectRoot, integration.refName);
     }
     yield* finish(graph);
+  });
+
+  const reconcileSettledGraph = Effect.fn("AutoTaskGraphWorker.reconcileSettledGraph")(function* (
+    snapshot: AutoGraphSnapshot,
+  ) {
+    const records = yield* projections
+      .getThreadRecords(snapshot.threadId, ["runs"], { runIds: [snapshot.runId] })
+      .pipe(
+        Effect.map((result) => ({
+          thread: result.thread,
+          rootRun: result.runs.find((item) => item.id === snapshot.runId),
+        })),
+        Effect.orElseSucceed(() => undefined),
+      );
+    const info = yield* integrationInfoFor(snapshot.runId);
+    const project =
+      records === undefined
+        ? Option.none()
+        : yield* projects.getById(records.thread.projectId).pipe(Effect.orElseSucceed(Option.none));
+    const repository = Option.getOrNull(project)?.workspaceRoot;
+    const rootRun = records?.rootRun;
+
+    if (
+      rootRun?.status === "completed" &&
+      rootRun.autoPublishReserved !== undefined &&
+      snapshot.phase === "publishing" &&
+      snapshot.pendingPublish !== undefined &&
+      repository !== undefined
+    ) {
+      const publishResult = yield* merger
+        .publish({
+          repository,
+          branch: rootRun.autoPublishReserved.branch,
+          commit: rootRun.autoPublishReserved.commit,
+        })
+        .pipe(Effect.result);
+      yield* clearRef(repository, info.refName);
+      const updated: AutoGraphSnapshot =
+        publishResult._tag === "Success"
+          ? {
+              ...withoutPendingPublish(snapshot),
+              phase: "completed",
+              integrationBranch: rootRun.autoPublishReserved.branch,
+              revision: snapshot.revision + 1,
+            }
+          : {
+              ...withoutPendingPublish(snapshot),
+              phase: "failed",
+              detail: publishResult.failure.message,
+              revision: snapshot.revision + 1,
+            };
+      yield* store.saveGraph(updated);
+      return;
+    }
+
+    let current = snapshot;
+    let stopWarning: string | undefined;
+    if (records !== undefined) {
+      const stopped = yield* stopWorkers(records.thread.projectId, current);
+      current = stopped.snapshot;
+      stopWarning = stopped.warning;
+    }
+    yield* clearRef(repository, info.refName);
+
+    const phase: AutoGraphSnapshot["phase"] =
+      rootRun?.status === "completed"
+        ? "completed"
+        : rootRun?.status === "cancelled" ||
+            rootRun?.status === "interrupted" ||
+            (records !== undefined &&
+              (records.thread.archivedAt !== null || records.thread.deletedAt !== null))
+          ? "cancelled"
+          : "failed";
+    const baseDetail =
+      current.detail ??
+      (phase === "completed"
+        ? "Multi-Agent work completed."
+        : phase === "cancelled"
+          ? "Multi-Agent work stopped before settling its graph state."
+          : "The root run ended before this graph finished.");
+    const detail = stopWarning === undefined ? baseDetail : `${baseDetail} ${stopWarning}`;
+    const nextTasks =
+      phase === "completed"
+        ? current.tasks
+        : current.tasks.map((task) =>
+            task.status === "pending" ? { ...task, status: "cancelled" as const } : task,
+          );
+    const finalSnapshot: AutoGraphSnapshot = {
+      ...withoutPendingPublish(current),
+      phase,
+      detail,
+      tasks: nextTasks,
+      revision: current.revision + 1,
+    };
+    yield* store.saveGraph(finalSnapshot);
   });
 
   const schedule = (run: OrchestrationV2Run) =>
@@ -555,14 +1044,58 @@ const make = Effect.gen(function* () {
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           () =>
-            finish({
-              runId: run.id,
-              threadId: run.threadId,
-              revision: 0,
-              phase: "failed",
-              startedAtMs: 0,
-              tasks: [],
-              detail: "The orchestration worker could not recover this graph.",
+            Effect.gen(function* () {
+              const loaded = yield* store.loadGraph(run.id);
+              const thread = yield* projections.getThreadRecords(run.threadId, []).pipe(
+                Effect.map((result) => result.thread),
+                Effect.orElseSucceed(() => undefined),
+              );
+              const project =
+                thread === undefined
+                  ? Option.none()
+                  : yield* projects
+                      .getById(thread.projectId)
+                      .pipe(Effect.orElseSucceed(Option.none));
+              const info = yield* integrationInfoFor(run.id);
+              const repository = Option.getOrNull(project)?.workspaceRoot;
+              if (loaded !== undefined) {
+                let failedGraph = loaded;
+                let stopWarning: string | undefined;
+                if (thread !== undefined) {
+                  const stopped = yield* stopWorkers(thread.projectId, loaded);
+                  failedGraph = stopped.snapshot;
+                  stopWarning = stopped.warning;
+                }
+                const baseDetail =
+                  failedGraph.detail ?? "The orchestration worker encountered an unexpected error.";
+                const detail =
+                  stopWarning === undefined ? baseDetail : `${baseDetail} ${stopWarning}`;
+                const next: AutoGraphSnapshot = {
+                  ...withoutPendingPublish(failedGraph),
+                  phase: "failed",
+                  detail,
+                  tasks: failedGraph.tasks.map((task) =>
+                    task.status === "pending" ? { ...task, status: "cancelled" as const } : task,
+                  ),
+                  revision: failedGraph.revision + 1,
+                };
+                if (yield* store.saveGraph(next)) {
+                  failedGraph = next;
+                }
+                yield* clearRef(repository, info.refName);
+                yield* finish(failedGraph);
+                return;
+              }
+              yield* clearRef(repository, info.refName);
+              yield* finish({
+                runId: run.id,
+                threadId: run.threadId,
+                revision: 0,
+                phase: "failed",
+                startedAtMs: 0,
+                tasks: [],
+                detail: "The orchestration worker could not recover this graph.",
+              });
             }).pipe(
               Effect.catch(() =>
                 Effect.logWarning("Auto graph could not settle", { runId: run.id }),
@@ -583,10 +1116,19 @@ const make = Effect.gen(function* () {
     ),
   );
   yield* forkParked(
-    projections.getStartingAutoGraphRuns.pipe(
-      Effect.flatMap((pending) =>
-        Effect.forEach(pending, schedule, { discard: true, concurrency: 4 }),
-      ),
+    Effect.gen(function* () {
+      const [pendingRuns, activeGraphs] = yield* Effect.all([
+        projections.getStartingAutoGraphRuns,
+        store.activeGraphs,
+      ]);
+      const startingIds = new Set(pendingRuns.map((run) => run.id));
+      yield* Effect.forEach(pendingRuns, schedule, { discard: true, concurrency: 4 });
+      const settledOrphanGraphs = activeGraphs.filter((graph) => !startingIds.has(graph.runId));
+      yield* Effect.forEach(settledOrphanGraphs, reconcileSettledGraph, {
+        discard: true,
+        concurrency: 4,
+      });
+    }).pipe(
       Effect.catch(() =>
         Effect.logWarning("Auto task graph recovery could not read saved progress"),
       ),

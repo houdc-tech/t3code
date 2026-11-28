@@ -21,10 +21,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as AgentCapabilityRegistry from "./AgentCapabilityRegistry.ts";
+import * as AutoOrchestrationStore from "./AutoOrchestrationStore.ts";
 import { generateAutoText } from "./autoTextGeneration.ts";
 
 export class AutoRoutingError extends Schema.TaggedError<AutoRoutingError>()("AutoRoutingError", {
@@ -35,6 +38,8 @@ export class AutoRoutingError extends Schema.TaggedError<AutoRoutingError>()("Au
     "settings",
     "multi_requires_idle_text",
     "multi_prompt_too_long",
+    "multi_unavailable",
+    "multi_requires_single_git_repo",
   ]),
 }) {
   override get message() {
@@ -51,6 +56,10 @@ export class AutoRoutingError extends Schema.TaggedError<AutoRoutingError>()("Au
         return "Multi-Agent needs plain text in an idle thread. Send without attachments or added context, or use Manual.";
       case "multi_prompt_too_long":
         return "The Multi-Agent prompt is too long. Shorten the prompt or choose Auto or Manual.";
+      case "multi_unavailable":
+        return "Multi-Agent needs durable local storage on this server.";
+      case "multi_requires_single_git_repo":
+        return "Multi-Agent needs a single-repository Git project with an initial commit.";
     }
   }
 }
@@ -143,6 +152,7 @@ interface SelectionInput {
   readonly baseline: ModelSelection;
   readonly runtimeMode: RuntimeMode;
   readonly cwd: string | null;
+  readonly hasOutputSchema?: boolean;
   readonly startupFallbackFrom?: ProviderInstanceId;
   readonly workerTaskType?: AutoOrchestrationTaskType;
   readonly onlyProvider?: ProviderInstanceId;
@@ -298,6 +308,9 @@ const make = Effect.gen(function* () {
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const capabilities = yield* AgentCapabilityRegistry.AgentCapabilityRegistry;
   const generators = yield* Effect.serviceOption(TextGenerators.TextGenerators);
+  const autoStore = yield* Effect.serviceOption(AutoOrchestrationStore.AutoOrchestrationStore);
+  const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+  const gitDriver = yield* Effect.serviceOption(GitVcsDriver.GitVcsDriver);
 
   const select = Effect.fn("AutoRouter.select")(function* (input: SelectionInput) {
     if (input.preference === "manual") return undefined;
@@ -314,6 +327,42 @@ const make = Effect.gen(function* () {
     }
     if (input.startupFallbackFrom !== undefined && !policy.fallbackOnStartupFailure)
       return undefined;
+    const checksMultiEligibility =
+      input.workerTaskType === undefined &&
+      input.startupFallbackFrom === undefined &&
+      (mode === "multi-agent" ||
+        (mode === "auto" && policy.autoEscalateToMultiAgent && input.hasOutputSchema !== true));
+    const multiIneligible = checksMultiEligibility
+      ? yield* Effect.gen(function* () {
+          if (Option.isSome(autoStore) && !autoStore.value.durable) {
+            return "multi_unavailable" as const;
+          }
+          if (Option.isSome(projectService)) {
+            const project = yield* projectService.value
+              .getById(input.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            if (Option.isNone(project) || (project.value.trackedFolders?.length ?? 0) > 0) {
+              return "multi_requires_single_git_repo" as const;
+            }
+            if (Option.isSome(gitDriver)) {
+              const hasHead = yield* gitDriver.value
+                .resolveCommit({
+                  cwd: input.cwd ?? project.value.workspaceRoot,
+                  revision: "HEAD",
+                })
+                .pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                );
+              if (!hasHead) return "multi_requires_single_git_repo" as const;
+            }
+          }
+          return undefined;
+        })
+      : undefined;
+    if (mode === "multi-agent" && multiIneligible !== undefined) {
+      return yield* new AutoRoutingError({ reason: multiIneligible });
+    }
     const [snapshots, ids, quota, assessment] = yield* Effect.all(
       [
         providers.getProviders,
@@ -335,6 +384,8 @@ const make = Effect.gen(function* () {
     const multi =
       input.workerTaskType === undefined &&
       input.startupFallbackFrom === undefined &&
+      input.hasOutputSchema !== true &&
+      multiIneligible === undefined &&
       (mode === "multi-agent" ||
         (mode === "auto" &&
           policy.autoEscalateToMultiAgent &&

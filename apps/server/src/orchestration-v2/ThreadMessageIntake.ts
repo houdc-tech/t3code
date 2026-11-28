@@ -186,7 +186,10 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
     (command.executionMode === "multi-agent" || canRouteTurn(command)) &&
     !(yield* threads.hasReceipt(command.commandId))
   ) {
-    if (!canRouteTurn(command))
+    if (
+      !canRouteTurn(command) ||
+      (command.executionMode === "multi-agent" && command.outputSchema !== undefined)
+    )
       return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
     const shell = yield* threads.getThreadShell(command.threadId);
     if (shell !== null && shell.activeRunId === null && shell.pendingRuntimeRequest === null) {
@@ -196,10 +199,15 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         text: command.text,
         baseline: command.modelSelection ?? shell.modelSelection,
         runtimeMode: shell.runtimeMode,
+        ...(command.outputSchema === undefined ? {} : { hasOutputSchema: true }),
         cwd: shell.worktreePath,
       });
       if (selection !== undefined) {
-        routing = { commandIds: [command.commandId], decision: selection.decision };
+        routing = {
+          commandIds: [command.commandId],
+          decision: selection.decision,
+          ...(command.executionMode === "multi-agent" ? { explicitMultiAgent: true } : {}),
+        };
         const { deliveryIntent: _intent, ...request } = command;
         command = { ...request, modelSelection: selection.modelSelection };
       }
@@ -378,6 +386,7 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
     preference === "multi-agent" &&
     (input.initialMessage === undefined ||
       input.initialMessage.context !== undefined ||
+      input.initialMessage.outputSchema !== undefined ||
       !canRoute(input.initialMessage))
   ) {
     return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
@@ -393,20 +402,50 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
     const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
     const receiptId = input.reuseExistingThread === true ? messageCommandId : input.commandId;
     if (!(yield* threads.hasReceipt(receiptId))) {
-      const selection = yield* selectRoute({
-        projectId: input.projectId,
-        preference,
-        text: input.initialMessage.text,
-        baseline: input.modelSelection,
-        runtimeMode: input.runtimeMode,
-        cwd:
-          input.workspaceStrategy.type === "existing_worktree"
-            ? input.workspaceStrategy.worktreePath
-            : null,
-      });
-      if (selection !== undefined) {
-        input = { ...input, modelSelection: selection.modelSelection };
-        routing = { commandIds: [input.commandId, messageCommandId], decision: selection.decision };
+      const existingShell =
+        input.reuseExistingThread === true && input.threadId !== undefined
+          ? yield* threads.getThreadShell(input.threadId).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ThreadLaunch.ThreadLaunchError({
+                    operation: "dispatch-message",
+                    commandId: input.commandId,
+                    projectId: input.projectId,
+                    threadId: input.threadId,
+                    cause,
+                  }),
+              ),
+            )
+          : null;
+      const existingBusy =
+        existingShell !== null &&
+        (existingShell.activeRunId !== null || existingShell.pendingRuntimeRequest !== null);
+      if (existingBusy) {
+        if (preference === "multi-agent") {
+          return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
+        }
+      } else {
+        const selection = yield* selectRoute({
+          projectId: input.projectId,
+          preference,
+          text: input.initialMessage.text,
+          baseline: input.modelSelection,
+          runtimeMode: input.runtimeMode,
+          ...(input.initialMessage.outputSchema === undefined ? {} : { hasOutputSchema: true }),
+          cwd:
+            existingShell?.worktreePath ??
+            (input.workspaceStrategy.type === "existing_worktree"
+              ? input.workspaceStrategy.worktreePath
+              : null),
+        });
+        if (selection !== undefined) {
+          input = { ...input, modelSelection: selection.modelSelection };
+          routing = {
+            commandIds: [input.commandId, messageCommandId],
+            decision: selection.decision,
+            ...(preference === "multi-agent" ? { explicitMultiAgent: true } : {}),
+          };
+        }
       }
     }
   }

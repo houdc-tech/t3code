@@ -91,3 +91,62 @@ it.effect(
       ),
     ),
 );
+
+it.effect("pins and clears integration refs idempotently while rejecting invalid revisions", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const vcs = yield* VcsProcess.VcsProcess;
+    const integration = yield* WorktreeIntegration.WorktreeIntegration;
+    const git = (cwd: string, ...args: ReadonlyArray<string>) =>
+      vcs
+        .run({
+          command: "git",
+          operation: "test",
+          cwd,
+          args: [...args],
+          maxOutputBytes: 8_192,
+        })
+        .pipe(Effect.map((result) => result.stdout.trim()));
+
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-worktree-ref-" });
+    const project = path.join(root, "repo");
+    yield* fs.makeDirectory(project);
+    yield* git(project, "init", "-b", "main");
+    yield* fs.writeFileString(path.join(project, "a.txt"), "base");
+    yield* git(project, "config", "user.email", "test@example.com");
+    yield* git(project, "config", "user.name", "Test");
+    yield* git(project, "add", "a.txt");
+    yield* git(project, "commit", "-m", "Base");
+    const base = yield* git(project, "rev-parse", "HEAD");
+    const refName = `refs/t3/auto-graph/${"a".repeat(24)}/integration`;
+
+    yield* integration.pinIntegrationRef({ repository: project, refName, commit: base });
+    assert.equal(yield* git(project, "rev-parse", refName), base);
+
+    yield* integration.clearIntegrationRef({ repository: project, refName });
+    const missing = yield* git(project, "show-ref", "--verify", "--quiet", refName).pipe(
+      Effect.flip,
+    );
+    assert.isDefined(missing);
+
+    yield* integration.clearIntegrationRef({ repository: project, refName });
+
+    const badRef = yield* integration
+      .pinIntegrationRef({ repository: project, refName: "refs/heads/main", commit: base })
+      .pipe(Effect.flip);
+    assert.equal(badRef.reason, "invalid_revision");
+
+    const badCommit = yield* integration
+      .pinIntegrationRef({ repository: project, refName, commit: "not-an-oid" })
+      .pipe(Effect.flip);
+    assert.equal(badCommit.reason, "invalid_revision");
+  }).pipe(
+    Effect.provide(
+      WorktreeIntegration.layer.pipe(
+        Layer.provideMerge(VcsProcess.layer),
+        Layer.provideMerge(NodeServices.layer),
+      ),
+    ),
+  ),
+);

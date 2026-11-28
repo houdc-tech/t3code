@@ -10,6 +10,7 @@ import {
   EventId,
   GuestMessageId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   RunId,
   RuntimeRequestId,
@@ -37,6 +38,7 @@ import {
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,
 } from "./Orchestrator.ts";
+import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 
@@ -676,5 +678,157 @@ it.effect("a queued /logout edit without provider management must keep an attach
     ]);
     expect(captured[1]).not.toHaveProperty("attachments");
     expect(captured[2]).not.toHaveProperty("attachments");
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect("rejects multi-agent with outputSchema in dispatchCommand and launchThread", () =>
+  Effect.gen(function* () {
+    const modelSelection = { instanceId: ProviderInstanceId.make("fallback"), model: "fixture" };
+    const dispatchRejected = yield* dispatchCommand({
+      type: "message.dispatch",
+      commandId: CommandId.make("cmd-multi-schema-dispatch"),
+      threadId: ThreadId.make("thread-multi-schema"),
+      messageId: MessageId.make("msg-multi-schema"),
+      text: "Analyze cleanly",
+      attachments: [],
+      outputSchema: { type: "object" },
+      executionMode: "multi-agent",
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    }).pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          hasReceipt: () => Effect.succeed(false),
+        }),
+      ),
+      Effect.provideService(
+        AutoRouter.AutoRouter,
+        AutoRouter.AutoRouter.of({
+          select: () =>
+            Effect.die("AutoRouter should not run when outputSchema blocks multi-agent"),
+        }),
+      ),
+      Effect.flip,
+    );
+    expect(dispatchRejected._tag).toBe("AutoRoutingError");
+    if (dispatchRejected._tag === "AutoRoutingError") {
+      expect(dispatchRejected.reason).toBe("multi_requires_idle_text");
+    }
+
+    const launchRejected = yield* ThreadMessageIntake.launchThread({
+      commandId: CommandId.make("cmd-multi-schema-launch"),
+      projectId: ProjectId.make("project-multi-schema"),
+      title: "Multi schema",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      workspaceStrategy: { type: "root" },
+      executionMode: "multi-agent",
+      initialMessage: {
+        text: "Analyze cleanly",
+        attachments: [],
+        outputSchema: { type: "object" },
+      },
+      createdBy: "user",
+      creationSource: "web",
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+        ),
+      ),
+      Effect.provideService(
+        AutoRouter.AutoRouter,
+        AutoRouter.AutoRouter.of({
+          select: () => Effect.die("AutoRouter should not run on launch outputSchema"),
+        }),
+      ),
+      Effect.flip,
+    );
+    expect(launchRejected._tag).toBe("AutoRoutingError");
+    if (launchRejected._tag === "AutoRoutingError") {
+      expect(launchRejected.reason).toBe("multi_requires_idle_text");
+    }
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect("handles launchThread reuseExistingThread on a busy thread without routing", () =>
+  Effect.gen(function* () {
+    const modelSelection = { instanceId: ProviderInstanceId.make("fallback"), model: "fixture" };
+    const threadId = ThreadId.make("thread-reuse-busy");
+    const launched: Array<{
+      readonly routing: typeof RoutingDecisionForCommand.Service;
+      readonly selection: typeof modelSelection;
+    }> = [];
+    const baseLaunch = {
+      projectId: ProjectId.make("project-reuse-busy"),
+      threadId,
+      reuseExistingThread: true,
+      title: "Busy reuse",
+      modelSelection,
+      runtimeMode: "approval-required" as const,
+      interactionMode: "default" as const,
+      workspaceStrategy: { type: "root" as const },
+      initialMessage: { text: "Queue onto busy reused thread", attachments: [] },
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    };
+    const deps = Layer.mergeAll(
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        hasReceipt: () => Effect.succeed(false),
+        getThreadShell: () =>
+          Effect.succeed({
+            ...liveThreadShell(threadId, { activeRunId: RunId.make("run:busy") }),
+            worktreePath: "/repo/wt",
+          }),
+      }),
+      Layer.mock(ThreadLaunch.ThreadLaunchService)({
+        launch: (input) =>
+          Effect.gen(function* () {
+            const routing = yield* RoutingDecisionForCommand;
+            launched.push({ routing, selection: input.modelSelection });
+            return {
+              threadId,
+              resumed: false,
+            } as ThreadLaunch.ThreadLaunchResult;
+          }),
+      }),
+    );
+
+    const rejectedMulti = yield* ThreadMessageIntake.launchThread({
+      ...baseLaunch,
+      commandId: CommandId.make("cmd-reuse-busy-multi"),
+      executionMode: "multi-agent",
+    }).pipe(
+      Effect.provide(deps),
+      Effect.provideService(
+        AutoRouter.AutoRouter,
+        AutoRouter.AutoRouter.of({
+          select: () => Effect.die("AutoRouter must not run on busy reused thread"),
+        }),
+      ),
+      Effect.flip,
+    );
+    expect(rejectedMulti._tag).toBe("AutoRoutingError");
+    if (rejectedMulti._tag === "AutoRoutingError") {
+      expect(rejectedMulti.reason).toBe("multi_requires_idle_text");
+    }
+
+    yield* ThreadMessageIntake.launchThread({
+      ...baseLaunch,
+      commandId: CommandId.make("cmd-reuse-busy-auto"),
+      executionMode: "auto",
+    }).pipe(
+      Effect.provide(deps),
+      Effect.provideService(
+        AutoRouter.AutoRouter,
+        AutoRouter.AutoRouter.of({
+          select: () => Effect.die("AutoRouter must not run on busy reused thread"),
+        }),
+      ),
+    );
+    expect(launched).toEqual([{ routing: undefined, selection: modelSelection }]);
   }).pipe(Effect.provide(layerIntakeTest)),
 );

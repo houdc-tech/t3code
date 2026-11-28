@@ -8,6 +8,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -20,6 +21,7 @@ import {
   RELAY_URL_SECRET,
 } from "../cloud/config.ts";
 import * as ServerConfig from "../config.ts";
+import * as AutoOrchestrationStore from "../autoOrchestration/AutoOrchestrationStore.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
 
 const layerServerEnvironment = (baseDir: string) =>
@@ -364,5 +366,41 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         expect(disabled.capabilities.agentActivityPublishing).toBe(false);
       }).pipe(Effect.provide(layerTest));
     }),
+  );
+
+  it.effect("gates multiAgentRouting capability on durable AutoOrchestrationStore storage", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-server-env-multi-cap-",
+      });
+
+      const readDescriptor = <E = never>(
+        storeLayer?: Layer.Layer<AutoOrchestrationStore.AutoOrchestrationStore, E>,
+      ) => {
+        const baseLayer = ServerEnvironment.layer.pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+        );
+        const layer =
+          storeLayer === undefined ? baseLayer : baseLayer.pipe(Layer.provide(storeLayer));
+        return Effect.gen(function* () {
+          const env = yield* ServerEnvironment.ServerEnvironment;
+          return yield* env.getDescriptor;
+        }).pipe(Effect.provide(layer));
+      };
+
+      const withoutStore = yield* readDescriptor();
+      expect(withoutStore.capabilities.multiAgentRouting).toBe(false);
+
+      const memoryStore = yield* readDescriptor(AutoOrchestrationStore.layerDatabase(":memory:"));
+      expect(memoryStore.capabilities.multiAgentRouting).toBe(false);
+
+      const durableStore = yield* readDescriptor(
+        AutoOrchestrationStore.layerDatabase(path.join(baseDir, "auto.sqlite")),
+      );
+      expect(durableStore.capabilities.multiAgentRouting).toBe(true);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -829,6 +829,12 @@ export const OrchestrationV2Run = Schema.Struct({
   autoRouting: Schema.optionalKey(AutoRoutingDecision),
   autoStartupFailure: Schema.optionalKey(Schema.Literal(true)),
   autoManagedTask: Schema.optionalKey(Schema.Literal(true)),
+  autoPublishReserved: Schema.optionalKey(
+    Schema.Struct({
+      branch: Schema.String,
+      commit: Schema.String,
+    }),
+  ),
   providerThreadId: Schema.NullOr(ProviderThreadId),
   userMessageId: MessageId,
   rootNodeId: Schema.NullOr(NodeId),
@@ -3862,6 +3868,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     status: Schema.optionalKey(Schema.Literals(["completed", "failed", "cancelled"])),
+    reservePublish: Schema.optionalKey(
+      Schema.Struct({
+        branch: Schema.String,
+        commit: Schema.String,
+      }),
+    ),
     summary: Schema.String.check(Schema.isMaxLength(8_000)),
   }),
   // The server issues this after checking the value against the run's declared schema.

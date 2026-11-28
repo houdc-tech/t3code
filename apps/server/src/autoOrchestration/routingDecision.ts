@@ -12,6 +12,7 @@ export class RoutingDecisionForCommand extends Context.Reference<
       readonly commandIds: ReadonlyArray<CommandId>;
       readonly decision: AutoRoutingDecision;
       readonly expectedRuntimeMode?: RuntimeMode;
+      readonly explicitMultiAgent?: boolean;
     }
   | undefined
 >("t3/autoOrchestration/RoutingDecisionForCommand", { defaultValue: () => undefined }) {}

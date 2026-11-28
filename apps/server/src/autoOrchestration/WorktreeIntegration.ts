@@ -38,6 +38,8 @@ class WorktreeIntegrationError extends Schema.TaggedError<WorktreeIntegrationErr
 }
 
 const isOid = (value: string): boolean => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+const isIntegrationRef = (value: string): boolean =>
+  /^refs\/t3\/auto-graph\/[a-f0-9]{20,64}\/integration$/.test(value);
 
 export class WorktreeIntegration extends Context.Service<
   WorktreeIntegration,
@@ -49,6 +51,15 @@ export class WorktreeIntegration extends Context.Service<
       readonly ownedPaths: ReadonlyArray<string>;
       readonly readOnly?: boolean;
     }) => Effect.Effect<string, WorktreeIntegrationError>;
+    readonly pinIntegrationRef: (input: {
+      readonly repository: string;
+      readonly refName: string;
+      readonly commit: string;
+    }) => Effect.Effect<void, WorktreeIntegrationError>;
+    readonly clearIntegrationRef: (input: {
+      readonly repository: string;
+      readonly refName: string;
+    }) => Effect.Effect<void, WorktreeIntegrationError>;
     readonly publish: (input: {
       readonly repository: string;
       readonly branch: string;
@@ -145,6 +156,61 @@ const make = Effect.gen(function* () {
     if (!isOid(commit)) return yield* new WorktreeIntegrationError({ reason: "git_failed" });
     return commit;
   });
+  const pinIntegrationRef: WorktreeIntegration["Service"]["pinIntegrationRef"] = Effect.fn(
+    "WorktreeIntegration.pinIntegrationRef",
+  )(function* (input) {
+    if (!isOid(input.commit) || !isIntegrationRef(input.refName)) {
+      return yield* new WorktreeIntegrationError({ reason: "invalid_revision" });
+    }
+    yield* vcs
+      .run({
+        command: "git",
+        operation: "WorktreeIntegration.pinIntegrationRef",
+        cwd: input.repository,
+        args: ["update-ref", input.refName, input.commit],
+        maxOutputBytes: 2_000,
+      })
+      .pipe(
+        Effect.mapError((cause) => new WorktreeIntegrationError({ reason: "git_failed", cause })),
+      );
+  });
+  const clearIntegrationRef: WorktreeIntegration["Service"]["clearIntegrationRef"] = Effect.fn(
+    "WorktreeIntegration.clearIntegrationRef",
+  )(function* (input) {
+    if (!isIntegrationRef(input.refName)) {
+      return yield* new WorktreeIntegrationError({ reason: "invalid_revision" });
+    }
+    const result = yield* vcs
+      .run({
+        command: "git",
+        operation: "WorktreeIntegration.clearIntegrationRef",
+        cwd: input.repository,
+        args: ["update-ref", "-d", input.refName],
+        allowNonZeroExit: true,
+        maxOutputBytes: 2_000,
+      })
+      .pipe(
+        Effect.mapError((cause) => new WorktreeIntegrationError({ reason: "git_failed", cause })),
+      );
+    if (result.exitCode !== 0 && !/not found|cannot lock ref|no such ref/i.test(result.stderr)) {
+      const stillExists = yield* vcs
+        .run({
+          command: "git",
+          operation: "WorktreeIntegration.clearIntegrationRef.verify",
+          cwd: input.repository,
+          args: ["show-ref", "--verify", "--quiet", input.refName],
+          allowNonZeroExit: true,
+          maxOutputBytes: 2_000,
+        })
+        .pipe(
+          Effect.map((check) => check.exitCode === 0),
+          Effect.orElseSucceed(() => true),
+        );
+      if (stillExists) {
+        return yield* new WorktreeIntegrationError({ reason: "git_failed" });
+      }
+    }
+  });
   const publish: WorktreeIntegration["Service"]["publish"] = Effect.fn(
     "WorktreeIntegration.publish",
   )(function* (input) {
@@ -173,7 +239,7 @@ const make = Effect.gen(function* () {
       }
     }
   });
-  return WorktreeIntegration.of({ integrate, publish });
+  return WorktreeIntegration.of({ integrate, pinIntegrationRef, clearIntegrationRef, publish });
 });
 
 export const layer = Layer.effect(WorktreeIntegration, make);

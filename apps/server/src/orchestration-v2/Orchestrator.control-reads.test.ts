@@ -51,6 +51,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
+import { RoutingDecisionForCommand } from "../autoOrchestration/routingDecision.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 declare module "node:sqlite" {
@@ -3358,4 +3359,168 @@ it.each([
     assert.strictEqual(turn, findsFirstLegacy ? providerTurns[size - 2] : undefined);
     assert.isAtMost(reads.count, 2 * (size + size));
   },
+);
+
+it.effect("enforces under-lock multi-agent admission rules on raced message.dispatch", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const busyThreadId = ThreadId.make("thread:multi-admission-busy");
+    const schemaThreadId = ThreadId.make("thread:multi-admission-schema");
+    const testProjectId = ProjectId.make("project:multi-admission");
+    const createThread = (threadId: ThreadId, title: string) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: testProjectId,
+        title,
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+    yield* createThread(busyThreadId, "Busy admission");
+    yield* createThread(schemaThreadId, "Schema admission");
+
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("dispatch:active"),
+      threadId: busyThreadId,
+      messageId: MessageId.make("message:active"),
+      text: "Run first task",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const activeRunId = (yield* projections.getThreadRecords(busyThreadId, ["runs"])).runs[0]!.id;
+
+    const explicitQueued = yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:explicit-queued"),
+        threadId: busyThreadId,
+        messageId: MessageId.make("message:explicit-queued"),
+        text: "Explicit multi queued",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("dispatch:explicit-queued")],
+          decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+          explicitMultiAgent: true,
+        }),
+        Effect.flip,
+      );
+    assert.equal(explicitQueued._tag, "OrchestratorCommandRejectedError");
+
+    const explicitSteer = yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:explicit-steer"),
+        threadId: busyThreadId,
+        messageId: MessageId.make("message:explicit-steer"),
+        text: "Explicit multi steer",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: activeRunId },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("dispatch:explicit-steer")],
+          decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+          explicitMultiAgent: true,
+        }),
+        Effect.flip,
+      );
+    assert.equal(explicitSteer._tag, "OrchestratorCommandRejectedError");
+
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:auto-queued"),
+        threadId: busyThreadId,
+        messageId: MessageId.make("message:auto-queued"),
+        text: "Auto escalate queued",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("dispatch:auto-queued")],
+          decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+        }),
+      );
+    const busyRecords = yield* projections.getThreadRecords(busyThreadId, ["runs", "turnItems"]);
+    const queuedRun = busyRecords.runs.find(
+      (run) => run.userMessageId === MessageId.make("message:auto-queued"),
+    );
+    assert.equal(queuedRun?.status, "queued");
+    assert.isUndefined(queuedRun?.autoRouting);
+    assert.isFalse(busyRecords.turnItems.some((item) => item.title === "Multi-Agent"));
+
+    const explicitSchema = yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:explicit-schema"),
+        threadId: schemaThreadId,
+        messageId: MessageId.make("message:explicit-schema"),
+        text: "Explicit multi schema",
+        attachments: [],
+        outputSchema: { type: "object" },
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("dispatch:explicit-schema")],
+          decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+          explicitMultiAgent: true,
+        }),
+        Effect.flip,
+      );
+    assert.equal(explicitSchema._tag, "OrchestratorCommandRejectedError");
+
+    yield* orchestrator
+      .dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("dispatch:auto-schema"),
+        threadId: schemaThreadId,
+        messageId: MessageId.make("message:auto-schema"),
+        text: "Auto escalate schema",
+        attachments: [],
+        outputSchema: { type: "object" },
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(
+        Effect.provideService(RoutingDecisionForCommand, {
+          commandIds: [CommandId.make("dispatch:auto-schema")],
+          decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+        }),
+      );
+    const schemaRecords = yield* projections.getThreadRecords(schemaThreadId, [
+      "runs",
+      "turnItems",
+    ]);
+    const schemaRun = schemaRecords.runs.find(
+      (run) => run.userMessageId === MessageId.make("message:auto-schema"),
+    );
+    assert.isDefined(schemaRun?.autoRouting);
+    assert.isUndefined(schemaRun?.autoRouting?.mode);
+    assert.isFalse(schemaRecords.turnItems.some((item) => item.title === "Multi-Agent"));
+  }).pipe(Effect.provide(layerTest)),
 );

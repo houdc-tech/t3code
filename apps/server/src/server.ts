@@ -596,7 +596,12 @@ const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
   Layer.provide(T3ProjectFileLoader.layer),
 );
 
-const layerServerEnvironment = ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer));
+const layerAutoOrchestrationStore = AutoOrchestrationStore.layer;
+
+const layerServerEnvironment = ServerEnvironment.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(layerAutoOrchestrationStore),
+);
 
 const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
@@ -909,13 +914,16 @@ const layerCommandReadiness = HttpRouter.middleware(
 );
 
 const layerAutoCapabilities = AgentCapabilityRegistry.layer.pipe(
-  Layer.provide(AutoOrchestrationStore.layer),
+  Layer.provide(layerAutoOrchestrationStore),
 );
 const layerAutoRouter = AutoRouter.layer.pipe(
   Layer.provide(TextGenerators.layer),
   Layer.provide(layerAutoCapabilities),
   Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
   Layer.provide(ProjectionStoreV2.layer),
+  Layer.provide(layerAutoOrchestrationStore),
+  Layer.provide(RuntimeLayer.layerProjectService),
+  Layer.provide(GitVcsDriver.layer),
 );
 
 const layerMakeRoutes = Layer.mergeAll(
@@ -956,7 +964,7 @@ const layerMakeRoutes = Layer.mergeAll(
   AutoStartupFallback.layer.pipe(Layer.provide(layerAutoRouter)),
   AutoTaskGraphWorker.layer.pipe(
     Layer.provide(layerAutoRouter),
-    Layer.provide(AutoOrchestrationStore.layer),
+    Layer.provide(layerAutoOrchestrationStore),
     Layer.provide(TextGenerators.layer),
     Layer.provide(WorktreeIntegration.layer),
     Layer.provide(IdAllocator.layer),
@@ -1458,11 +1466,7 @@ const layerMakeServer = Layer.unwrap(
       Layer.provide(SelfHostedRelayConnector.layer),
       Layer.provide(CloudLink.layer.pipe(Layer.provideMerge(ConnectReachability.layer))),
       Layer.provideMerge(layerRuntimeServices),
-      Layer.provideMerge(
-        McpSessionRegistry.layer.pipe(
-          Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        ),
-      ),
+      Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),

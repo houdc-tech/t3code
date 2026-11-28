@@ -1,20 +1,27 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+  GitCommandError,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { decodeJsonReply } from "@t3tools/provider-core/server/textGenerationOperations";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as AgentCapabilityRegistry from "./AgentCapabilityRegistry.ts";
+import * as AutoOrchestrationStore from "./AutoOrchestrationStore.ts";
 import * as AutoRouter from "./AutoRouter.ts";
 
 const baselineId = ProviderInstanceId.make("first");
@@ -74,7 +81,7 @@ function routerLayer(
   overrides?: Partial<
     Pick<
       typeof DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
-      "taskPreferences" | "coordinatorModelSelection"
+      "taskPreferences" | "coordinatorModelSelection" | "autoEscalateToMultiAgent"
     >
   >,
 ) {
@@ -241,4 +248,138 @@ it.effect("selects a fallback before execution without widening runtime modes", 
       .pipe(Effect.flip);
     assert.equal(unavailable.reason, "no_candidate");
   }).pipe(Effect.provide(routerLayer(true))),
+);
+
+const eligibleRouterLayer = (
+  extraLayers: ReadonlyArray<Layer.Layer<never, unknown, never>>,
+  autoEscalateToMultiAgent = false,
+) =>
+  AutoRouter.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          providerInstances: configured,
+          projectSettingsOverrides: {
+            [project]: {
+              autoOrchestration: {
+                ...policy,
+                autoEscalateToMultiAgent,
+                defaultExecutionMode: "auto",
+              },
+            },
+          },
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([provider(baselineId), provider(alternativeId)]),
+        }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([baselineId, alternativeId]),
+        }),
+        Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+        Layer.succeed(AgentCapabilityRegistry.AgentCapabilityRegistry, {
+          quotaSnapshot: Effect.succeed({ nowMs: 100, sources: [], cooldowns: new Map() }),
+        }),
+        ...(extraLayers as [Layer.Layer<never>, ...Layer.Layer<never>[]]),
+      ),
+    ),
+  );
+
+const expectRoutingError = (
+  error: { readonly _tag: string; readonly reason?: AutoRouter.AutoRoutingError["reason"] },
+  reason: AutoRouter.AutoRoutingError["reason"],
+) => {
+  assert.equal(error._tag, "AutoRoutingError");
+  assert.equal(error.reason, reason);
+};
+
+it.effect(
+  "rejects explicit multi-agent when durable storage, single repo, or git HEAD is missing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-router-eligible-" });
+      const durableStore = AutoOrchestrationStore.layerDatabase(path.join(tempDir, "auto.sqlite"));
+
+      const nonDurable = yield* Effect.gen(function* () {
+        const router = yield* AutoRouter.AutoRouter;
+        return yield* router.select({ ...input, preference: "multi-agent" });
+      }).pipe(
+        Effect.provide(eligibleRouterLayer([AutoOrchestrationStore.layerDatabase(":memory:")])),
+        Effect.flip,
+      );
+      expectRoutingError(nonDurable, "multi_unavailable");
+
+      const multiRootProject = yield* Effect.gen(function* () {
+        const router = yield* AutoRouter.AutoRouter;
+        return yield* router.select({ ...input, preference: "multi-agent" });
+      }).pipe(
+        Effect.provide(
+          eligibleRouterLayer([
+            durableStore,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  workspaceRoot: "/repo",
+                  trackedFolders: [{ name: "extra", path: "/extra" }],
+                } as never),
+            }),
+          ]),
+        ),
+        Effect.flip,
+      );
+      expectRoutingError(multiRootProject, "multi_requires_single_git_repo");
+
+      const noHead = yield* Effect.gen(function* () {
+        const router = yield* AutoRouter.AutoRouter;
+        return yield* router.select({ ...input, preference: "multi-agent" });
+      }).pipe(
+        Effect.provide(
+          eligibleRouterLayer([
+            durableStore,
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () =>
+                Effect.succeedSome({
+                  workspaceRoot: "/repo",
+                  trackedFolders: [],
+                } as never),
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveCommit: () =>
+                Effect.fail(
+                  new GitCommandError({
+                    operation: "resolveCommit",
+                    command: "git rev-parse HEAD",
+                    cwd: "/repo",
+                    detail: "unknown revision HEAD",
+                  }),
+                ),
+            }),
+          ]),
+        ),
+        Effect.flip,
+      );
+      expectRoutingError(noHead, "multi_requires_single_git_repo");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "degrades auto escalation to single-agent selection when multi-agent prerequisites are absent",
+  () =>
+    Effect.gen(function* () {
+      const selection = yield* Effect.gen(function* () {
+        const router = yield* AutoRouter.AutoRouter;
+        return yield* router.select({
+          ...input,
+          preference: "auto",
+          text: "Redesign the architecture across multiple components, implement modules, and review.",
+        });
+      }).pipe(
+        Effect.provide(
+          eligibleRouterLayer([AutoOrchestrationStore.layerDatabase(":memory:")], true),
+        ),
+      );
+      assert.isDefined(selection);
+      assert.isUndefined(selection?.decision.mode);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

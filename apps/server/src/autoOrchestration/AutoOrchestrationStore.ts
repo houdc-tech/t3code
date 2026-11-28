@@ -58,7 +58,7 @@ const make = Effect.fn("AutoOrchestrationStore.make")(function* (durable: boolea
     return row === undefined ? undefined : yield* Schema.decodeEffect(graphJson)(row.snapshot);
   });
   const activeGraphs = sql<{ snapshot: string }>`SELECT snapshot FROM task_graphs
-    WHERE phase IN ('planning', 'running') ORDER BY run_id`.pipe(
+    WHERE phase IN ('planning', 'running', 'publishing', 'cancelling') ORDER BY run_id`.pipe(
     Effect.flatMap((rows) =>
       Effect.forEach(rows, ({ snapshot }) => Schema.decodeEffect(graphJson)(snapshot)),
     ),

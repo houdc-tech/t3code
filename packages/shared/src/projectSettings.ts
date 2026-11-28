@@ -1,5 +1,8 @@
 import {
   type ModelSelection,
+  type AutoOrchestrationSettings,
+  type ServerSettingsPatch,
+  type ExecutionMode,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectFileBackedSettingKey,
@@ -20,6 +23,22 @@ import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
 
 export type ProjectSettingSource = "environment" | "project" | "t3.json";
 
+export type ScopedOrchestrationSettingsPatch = Partial<
+  Pick<
+    AutoOrchestrationSettings,
+    | "enabled"
+    | "defaultExecutionMode"
+    | "allowCrossProviderDelegation"
+    | "fallbackOnStartupFailure"
+    | "reviewPolicy"
+  >
+>;
+
+// Clients complete these edits from each target's effective value before sending a replacement.
+export type ScopedServerSettingsPatch = Omit<ServerSettingsPatch, "autoOrchestration"> & {
+  readonly autoOrchestration?: ScopedOrchestrationSettingsPatch;
+};
+
 export type ProjectSettingSources = Readonly<
   Record<ProjectScopedServerSettingKey, ProjectSettingSource>
 >;
@@ -35,6 +54,31 @@ const EMPTY_OVERRIDES: ProjectSettingsOverrides = {};
 const ENVIRONMENT_SOURCES: ProjectSettingSources = Object.fromEntries(
   PROJECT_SCOPED_SERVER_SETTING_KEYS.map((key) => [key, "environment"]),
 ) as Record<ProjectScopedServerSettingKey, ProjectSettingSource>;
+
+export function autoRoutingSettingsForProject(
+  settings: ServerSettings | undefined,
+  projectId: ProjectId,
+) {
+  return (
+    settings?.projectSettingsOverrides[projectId]?.autoOrchestration ?? settings?.autoOrchestration
+  );
+}
+
+export function usesAutoRoutingByDefault(
+  settings: ServerSettings | undefined,
+  projectId: ProjectId,
+) {
+  const routing = autoRoutingSettingsForProject(settings, projectId);
+  return routing?.enabled === true && routing.defaultExecutionMode !== "manual";
+}
+
+export function nextExecutionMode(mode: ExecutionMode, supportsMultiAgent: boolean): ExecutionMode {
+  return mode === "manual"
+    ? "auto"
+    : mode === "auto" && supportsMultiAgent
+      ? "multi-agent"
+      : "manual";
+}
 
 export function hasProjectSettingsOverrides(
   settings: Pick<ServerSettings, "projectSettingsOverrides">,

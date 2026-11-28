@@ -664,6 +664,7 @@ export const layer: Layer.Layer<
       if (run.status !== "starting") {
         return;
       }
+      if (run.autoRouting?.mode === "multi-agent") return;
       captureStartingRun(run);
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
@@ -793,7 +794,10 @@ export const layer: Layer.Layer<
           readonly message?: string;
         }) {
           yield* settleRunBeforeStart({
-            run,
+            run:
+              failed.signal === "provider-session-open-failure" && run.autoRouting !== undefined
+                ? { ...run, autoStartupFailure: true }
+                : run,
             rootNode,
             attempt,
             turnItems: projection.turnItems,

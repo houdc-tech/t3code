@@ -10,6 +10,7 @@ import {
   EventId,
   GuestMessageId,
   MessageId,
+  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -29,6 +30,9 @@ import {
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AutoRouter from "../autoOrchestration/AutoRouter.ts";
+import { RoutingDecisionForCommand } from "../autoOrchestration/routingDecision.ts";
+import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import {
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorDispatchError,
@@ -44,6 +48,71 @@ const layerIntakeTest = ServerConfig.layerTest(process.cwd(), {
 }).pipe(
   Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   Layer.provideMerge(ServerSettings.layerTest()),
+);
+
+it.effect(
+  "applies Auto only once for a new idle send and passes the server decision to dispatch",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("auto-routing-intake");
+      const active = ThreadId.make("auto-routing-active");
+      const replay = CommandId.make("auto-routing-replay");
+      const modelSelection = { instanceId: ProviderInstanceId.make("fallback"), model: "fixture" };
+      const decision = { taskType: "debug", reason: "quota_fallback" } as const;
+      const dispatched: Array<{
+        command: OrchestrationV2ServerCommand;
+        routing: typeof RoutingDecisionForCommand.Service;
+      }> = [];
+      const threadLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        hasReceipt: (commandId) => Effect.succeed(commandId === replay),
+        getThreadShell: (id) =>
+          Effect.succeed(
+            liveThreadShell(id, { activeRunId: id === active ? RunId.make("active") : null }),
+          ),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            const routing = yield* RoutingDecisionForCommand;
+            dispatched.push({ command, routing });
+            return { sequence: 1, storedEvents: [] };
+          }),
+      });
+      const command = {
+        type: "message.dispatch",
+        commandId: CommandId.make("auto-routing-fresh"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId,
+        executionMode: "auto",
+        messageId: MessageId.make("auto-message"),
+        text: "Fix the bug",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "auto",
+      } as const;
+      const router = AutoRouter.AutoRouter.of({
+        select: () => Effect.succeed({ modelSelection, decision }),
+      });
+      yield* Effect.forEach(
+        [
+          command,
+          { ...command, commandId: replay },
+          { ...command, threadId: active },
+          { ...command, text: "/compact" },
+          { ...command, deliveryIntent: "steer" as const },
+          { ...command, executionMode: "manual" as const },
+        ],
+        (request) => dispatchCommand(request),
+        { discard: true },
+      ).pipe(Effect.provide(threadLayer), Effect.provideService(AutoRouter.AutoRouter, router));
+      const { command: routed, routing } = dispatched[0]!;
+      expect(routed).toMatchObject({ modelSelection, dispatchMode: { type: "start_immediately" } });
+      expect(routed).not.toHaveProperty("deliveryIntent");
+      expect(routing).toEqual({ commandIds: [command.commandId], decision });
+      for (const entry of dispatched.slice(1)) {
+        expect(entry.command).not.toHaveProperty("modelSelection");
+        expect(entry.routing).toBeUndefined();
+      }
+    }).pipe(Effect.provide(layerIntakeTest)),
 );
 
 const layerFailingDispatchHandler =

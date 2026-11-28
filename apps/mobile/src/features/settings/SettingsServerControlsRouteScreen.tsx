@@ -8,12 +8,12 @@ import { AppText as Text } from "../../components/ui/AppText";
 import {
   type ResponseStreamingMode,
   type ServerSettings,
-  type ServerSettingsPatch,
   type ThreadEnvMode,
   type WorktreeSubmodules,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectScopedServerSettingKey,
 } from "@t3tools/contracts";
+import type { ScopedServerSettingsPatch } from "@t3tools/shared/projectSettings";
 import { useRef, useState } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -25,6 +25,7 @@ import {
 import { SettingsScreen } from "./components/SettingsScreen";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { BranchNamingSettings } from "./components/BranchNamingSettings";
+import { AutoOrchestrationSettingsSections } from "./components/AutoOrchestrationSettingsSections";
 import { DatabaseStorageNotice } from "./components/DatabaseStorageNotice";
 import { ListChoiceRow as SettingsChoiceRow } from "../../components/ui/ListChoiceRow";
 import { SettingsSection } from "./components/SettingsSection";
@@ -57,6 +58,7 @@ const PAGE_TITLES: Record<SettingsPage, string> = {
 
 const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettingKey[]> = {
   threads: [
+    "autoOrchestration",
     "defaultThreadEnvMode",
     "defaultRuntimeMode",
     "responseStreamingMode",
@@ -152,13 +154,13 @@ const AUTO_SETTLE_SETTING_KEYS: ReadonlySet<string> = new Set([
 function planServerSettingsWrites(
   targets: readonly ScopedMobileSettingsTarget[],
   projectSelected: boolean,
-  patch: ServerSettingsPatch,
+  patch: ScopedServerSettingsPatch,
 ) {
   const capable = targets.filter((target) => supportsSharedSettingsSync(target.environment));
   const others = targets.filter((target) => !supportsSharedSettingsSync(target.environment));
   const othersPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => !AUTO_SETTLE_SETTING_KEYS.has(key)),
-  ) as ServerSettingsPatch;
+  ) as ScopedServerSettingsPatch;
   return [
     ...planMobileScopedSettingsPatch(capable, projectSelected, patch),
     ...(Object.keys(othersPatch).length > 0
@@ -200,7 +202,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
   const [pendingWrites, setPendingWrites] = useState(0);
   const writeInFlight = useRef(false);
   // Closing views can save after controls disable; queue those patches behind the pending write.
-  const queuedPatch = useRef<{ key: string; patch: ServerSettingsPatch } | null>(null);
+  const queuedPatch = useRef<{ key: string; patch: ScopedServerSettingsPatch } | null>(null);
   const targetsKey = targets
     .map((target) => `${target.environment.environmentId}:${target.projectId}`)
     .join(",");
@@ -220,7 +222,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
     reference === null ||
     displayTargets.some((entry) => entry.settings[key] !== reference.settings[key]);
   const writeSettings = useSettingsWriter();
-  const write = (patch: ServerSettingsPatch) => {
+  const write = (patch: ScopedServerSettingsPatch) => {
     if (writeInFlight.current) {
       const queued = queuedPatch.current;
       queuedPatch.current = {
@@ -373,6 +375,11 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     />
                   ))}
                 </SettingsSection>
+                <AutoOrchestrationSettingsSections
+                  targets={displayTargets}
+                  disabled={disabled}
+                  write={write}
+                />
                 <SettingsSection
                   title={gt("Response streaming")}
                   footer={managed("responseStreamingMode")}

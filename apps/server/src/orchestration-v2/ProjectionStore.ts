@@ -580,6 +580,10 @@ export interface ProjectionStoreV2Shape {
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
   readonly getSubagentCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
+  readonly getDelegationUsage: (
+    threadId: ThreadId,
+    runId: RunId,
+  ) => Effect.Effect<{ readonly active: number; readonly inRun: number }, ProjectionStoreV2Error>;
   readonly getRunCount: (threadId: ThreadId) => Effect.Effect<number, ProjectionStoreV2Error>;
   /** Child threads of the thread's app-owned tasks, in task order, without decoding the tasks. */
   readonly listAppOwnedChildThreadIds: (
@@ -838,6 +842,10 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     runId: RunId,
   ) => Effect.Effect<OrchestrationV2Run | undefined, ProjectionStoreV2Error>;
+  readonly getStartingAutoGraphRuns: Effect.Effect<
+    ReadonlyArray<OrchestrationV2Run>,
+    ProjectionStoreV2Error
+  >;
   /**
    * One snapshot: the `windowSize` runs that ended last, unfinished runs, the runs of `taskIds` and
    * their wakes. `runsFloor` is set when older runs were left out; every run that ran after it is
@@ -6744,6 +6752,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         .pipe(Effect.mapError(controlReadError(threadId)));
 
+    const getStartingAutoGraphRuns =
+      sql<PayloadRow>`SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
+      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+      WHERE run.status = 'starting' AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
+        AND json_extract(run.payload_json, '$.autoRouting.mode') = 'multi-agent'`.pipe(
+        Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json))),
+        Effect.mapError(controlReadError(ThreadId.make("auto-orchestration"))),
+      );
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -6828,6 +6845,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         count: number;
       }>`SELECT COUNT(*) AS count FROM orchestration_v2_projection_subagents WHERE thread_id = ${threadId}`.pipe(
         Effect.map((rows) => rows[0]?.count ?? 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
+    const getDelegationUsage: ProjectionStoreV2Shape["getDelegationUsage"] = (threadId, runId) =>
+      sql<{ active: number; inRun: number }>`SELECT
+        COUNT(*) FILTER (WHERE status IN ('pending', 'running', 'waiting')) AS active,
+        COUNT(*) FILTER (WHERE run_id = ${runId}) AS inRun
+        FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ${threadId} AND origin = 'app_owned'`.pipe(
+        Effect.map((rows) => rows[0] ?? { active: 0, inRun: 0 }),
         Effect.mapError(controlReadError(threadId)),
       );
     const listAppOwnedChildThreadIds: ProjectionStoreV2Shape["listAppOwnedChildThreadIds"] = (
@@ -10026,6 +10052,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
+      getStartingAutoGraphRuns,
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),
@@ -10037,6 +10064,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getMessageCount: readOnReader(getMessageCount),
       getTranscriptByteFloor: readOnReader(getTranscriptByteFloor),
       getSubagentCount: readOnReader(getSubagentCount),
+      getDelegationUsage: readOnReader(getDelegationUsage),
       getRunCount: readOnReader(getRunCount),
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),

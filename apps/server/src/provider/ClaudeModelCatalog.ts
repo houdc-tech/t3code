@@ -51,9 +51,24 @@ function tryResolveClaudeModelCatalog(
     const adapter = decodeClaudeModelAdapter(entry.adapter ?? {});
     if (Option.isNone(profile) || Option.isNone(adapter)) return null;
     const model = ModelCatalog.catalogServerModel(resolved, entry);
+    const runtime = profile.value.claudeCode ?? {};
+    const defaultWindow = getProviderOptionCurrentValue(
+      model.capabilities?.optionDescriptors?.find((option) => option.id === "contextWindow"),
+    );
+    const capacity =
+      runtime.fixedContextWindowTokens ??
+      (typeof defaultWindow === "string"
+        ? runtime.contextWindowTokens?.[defaultWindow]
+        : undefined);
     models.push({
-      model: { ...model, capabilities: withUltracodeToggle(model.capabilities) },
-      runtime: profile.value.claudeCode ?? {},
+      model: {
+        ...model,
+        capabilities: withUltracodeToggle(model.capabilities),
+        ...(capacity !== undefined && Number.isSafeInteger(capacity) && capacity > 0
+          ? { contextWindowTokens: capacity }
+          : {}),
+      },
+      runtime,
       compatibility: adapter.value.claudeCode ?? {},
     });
   }

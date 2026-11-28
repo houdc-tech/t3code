@@ -877,6 +877,46 @@ it.layer(layerTest)("checkOpenCodeProviderStatus", (it) => {
     }),
   );
 
+  it.effect("publishes only declared positive context capacities for OpenCode 1 models", () =>
+    Effect.gen(function* () {
+      runtimeMock.state.inventory = {
+        providerList: {
+          connected: ["opencode"],
+          all: [
+            {
+              id: "opencode",
+              name: "OpenCode Zen",
+              models: {
+                input: {
+                  id: "input",
+                  name: "Input",
+                  limit: { context: 64_000, input: 60_000, output: 4_000 },
+                },
+                context: {
+                  id: "context",
+                  name: "Context",
+                  limit: { context: 32_000, output: 4_000 },
+                },
+                unknown: { id: "unknown", name: "Unknown", limit: { context: 0, output: 4_000 } },
+              },
+            },
+          ],
+          default: {},
+        },
+        agents: [],
+      };
+      const snapshot = yield* checkProvider(makeOpenCodeSettings());
+      NodeAssert.deepEqual(
+        snapshot.models.map((model) => [model.slug, model.contextWindowTokens]).toSorted(),
+        [
+          ["opencode/context", 32_000],
+          ["opencode/input", 60_000],
+          ["opencode/unknown", undefined],
+        ],
+      );
+    }),
+  );
+
   it.effect("reports the upgraded CLI without restarting a borrowed OpenCode server", () =>
     Effect.gen(function* () {
       const settings = makeOpenCodeSettings();

@@ -100,6 +100,7 @@ import { environmentServerConfigsAtom } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { runMobileComposerTransition } from "./draftHeroTransition";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
+import { usesAutoRoutingByDefault } from "@t3tools/shared/projectSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
@@ -206,6 +207,7 @@ type UsageLimitsPanel = ReturnType<typeof useUsageLimitsPanel>;
 type TimelineFollow = ReturnType<typeof useTimelineFollow>;
 
 interface ComposerSendInput {
+  readonly executionMode?: import("@t3tools/contracts").ExecutionMode | undefined;
   readonly environmentId: EnvironmentId;
   readonly routeThreadKey: string;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
@@ -310,6 +312,7 @@ interface ComposerSendInput {
 export function useComposerSend(input: ComposerSendInput) {
   const {
     environmentId,
+    executionMode,
     routeThreadKey,
     currentRouteThreadKeyRef,
     draftId,
@@ -1582,6 +1585,14 @@ export function useComposerSend(input: ComposerSendInput) {
         environmentId,
         input: {
           threadId: threadIdForSend,
+          ...(executionMode !== undefined
+            ? { executionMode }
+            : usesAutoRoutingByDefault(
+                  readEnvironmentPresentation(environmentId)?.serverConfig?.settings,
+                  activeProject.id,
+                )
+              ? { executionMode: "inherit" as const }
+              : {}),
           message: {
             messageId: messageIdForSend,
             role: "user",

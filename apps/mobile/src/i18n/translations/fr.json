@@ -5707,5 +5707,20 @@
   "99451a5d2d40440f": "Retirée par {by}.",
   "3ee30a50b70fffab": "Retirée par {by} : {reason}",
   "201490988858b511": "retirée par {by}",
-  "46d614fa7b4bf1e5": "Exécutions de workflow"
+  "46d614fa7b4bf1e5": "Exécutions de workflow",
+  "a72582ecf60db0bb": "Auto",
+  "8e406c01daf581fc": "Manuel",
+  "1c755b153d0cbb82": "Sélection automatique du modèle",
+  "707bd6a72af054b2": "Mode d’exécution",
+  "6551f0dc7b277607": "Multi-agent",
+  "ef9ab25a0ce34cac": "Désactivé",
+  "a68fca460ecc1c00": "Lorsque le code change",
+  "5df837c01830b63e": "Toujours",
+  "275115fdc430b0a5": "Orchestration automatique",
+  "b556444d3facca8c": "Mettez à jour les environnements sélectionnés pour configurer l’orchestration automatique.",
+  "3bfb7d6ec4576722": "Activer l’orchestration automatique",
+  "36245af5dbf2ac17": "Mode d’exécution par défaut",
+  "6808fab622a869ba": "Autoriser les délégations entre fournisseurs",
+  "ee3ad44af80695ab": "Réessayer avant l’envoi de la demande",
+  "7189586225b2f2c8": "Vérification indépendante"
 }

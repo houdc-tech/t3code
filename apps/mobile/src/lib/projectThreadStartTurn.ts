@@ -2,6 +2,7 @@ import {
   CommandId,
   MessageId,
   ThreadId,
+  type AutoRoutingPreference,
   type ChatAttachment,
   type ModelSelection,
   type OrchestrationMessageContext,
@@ -20,6 +21,7 @@ import { m, type MessageResolver } from "../i18n/messages";
 import type { UploadedMobileAttachment } from "./attachmentUpload";
 
 export interface ProjectThreadStartTurnSpec {
+  readonly executionMode?: AutoRoutingPreference;
   readonly projectId: ProjectId;
   readonly projectCwd: string;
   readonly threadId: string;
@@ -50,6 +52,7 @@ export function buildProjectThreadStartTurnInput(spec: ProjectThreadStartTurnSpe
   const isWorktree = spec.workspaceMode === "worktree";
   return {
     commandId: CommandId.make(spec.commandId),
+    ...(spec.executionMode === undefined ? {} : { executionMode: spec.executionMode }),
     creationSource: "mobile" as const,
     threadId: ThreadId.make(spec.threadId),
     message: {

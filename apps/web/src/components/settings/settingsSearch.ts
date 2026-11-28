@@ -785,6 +785,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("timestamp clock locale system browser os 12 hour 24 hour")],
   },
   {
+    id: "auto-orchestration",
+    title: msg("Auto Orchestration"),
+    to: "/settings/threads",
+    scope: "project-defaults",
+  },
+  {
     id: "response-streaming",
     title: msg("Response streaming"),
     to: "/settings/threads",

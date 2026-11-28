@@ -13032,5 +13032,20 @@
       "v": "v"
     },
     " more in Linked items"
-  ]
+  ],
+  "a72582ecf60db0bb": "Auto",
+  "8e406c01daf581fc": "Manual",
+  "1c755b153d0cbb82": "Automatic model selection",
+  "707bd6a72af054b2": "Execution mode",
+  "6551f0dc7b277607": "Multi-Agent",
+  "ef9ab25a0ce34cac": "Off",
+  "a68fca460ecc1c00": "When code changes",
+  "275115fdc430b0a5": "Auto Orchestration",
+  "b4ddace33e032e40": "Choose how new requests are routed and reviewed.",
+  "b556444d3facca8c": "Update the selected environments to configure Auto Orchestration.",
+  "3bfb7d6ec4576722": "Enable Auto Orchestration",
+  "36245af5dbf2ac17": "Default execution mode",
+  "6808fab622a869ba": "Allow cross-provider delegation",
+  "ee3ad44af80695ab": "Retry before a prompt is sent",
+  "7189586225b2f2c8": "Independent review"
 }

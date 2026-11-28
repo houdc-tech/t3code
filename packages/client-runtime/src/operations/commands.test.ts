@@ -270,6 +270,7 @@ describe("V2 environment commands", () => {
 
       yield* startThreadTurn({
         commandId: CommandId.make("launch-existing-worktree"),
+        executionMode: "auto",
         threadId: v2ThreadId,
         message: {
           messageId: MessageId.make("message-existing-worktree"),
@@ -296,6 +297,7 @@ describe("V2 environment commands", () => {
 
       expect(launches[0]).toMatchObject({
         threadId: v2ThreadId,
+        executionMode: "auto",
         title: "Continue here",
         generateTitle: true,
         workspaceStrategy: {
@@ -331,11 +333,13 @@ describe("V2 environment commands", () => {
           runtimeMode: "full-access",
           interactionMode: "default",
           dispatchMode: mode,
+          ...(mode === "queue" ? { executionMode: "inherit" as const } : {}),
         }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
         expect(commands.at(-1)).toMatchObject({
           type: "message.dispatch",
           dispatchMode: { type: expectedType },
+          ...(mode === "queue" ? { executionMode: "inherit" } : {}),
           ...(mode === "queue" ? {} : { deliveryIntent: mode }),
         });
       }

@@ -476,6 +476,7 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly autoRouting?: boolean;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -548,6 +549,9 @@ function makeLocalCommandHarness(input: {
   const messageId = MessageId.make("message-native-account-command");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
+    ...(input.autoRouting === true
+      ? { autoRouting: { taskType: "qa" as const, reason: "current_model" as const } }
+      : {}),
     id: runId,
     threadId,
     ordinal: 2,
@@ -3388,6 +3392,7 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({
       text: "Continue",
+      autoRouting: true,
       ensureThreadFailure: { _tag: "CodexAppServerUnresponsiveError", method: "thread/start" },
     });
 
@@ -3395,6 +3400,7 @@ effectIt.effect("fails rather than retries a provider thread request with an unk
 
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().runs.at(-1)?.autoStartupFailure).toBeUndefined();
   }),
 );
 
@@ -3418,32 +3424,38 @@ effectIt.effect("fails rather than starts a fresh thread when a resume outcome i
   }),
 );
 
-effectIt.effect("fails the run without a retry when the provider needs sign-in", () =>
-  Effect.gen(function* () {
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      openFailure: new ProviderAdapter.ProviderAdapterOpenSessionError({
-        driver: ProviderDriverKind.make("antigravity"),
-        providerSessionId: ProviderSessionId.make("new-provider-session"),
-        requiresSignIn: true,
-      }),
-    });
+effectIt.effect.each([false, true])(
+  "records a safe startup failure only when Auto is selected (%s)",
+  (autoRouting) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        autoRouting,
+        openFailure: new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: ProviderDriverKind.make("antigravity"),
+          providerSessionId: ProviderSessionId.make("new-provider-session"),
+          requiresSignIn: true,
+        }),
+      });
 
-    yield* harness.startWithRetry;
+      yield* harness.startWithRetry;
 
-    expect(harness.open).toHaveBeenCalledOnce();
-    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-    expect(harness.projection().turnItems).toMatchObject([
-      {
-        type: "error",
-        status: "failed",
-        failure: {
-          class: "provider_error",
-          message: "Failed to open antigravity provider session new-provider-session.",
+      expect(harness.open).toHaveBeenCalledOnce();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().runs.at(-1)?.autoStartupFailure).toBe(
+        autoRouting ? true : undefined,
+      );
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          status: "failed",
+          failure: {
+            class: "provider_error",
+            message: "Failed to open antigravity provider session new-provider-session.",
+          },
         },
-      },
-    ]);
-  }),
+      ]);
+    }),
 );
 
 effectIt.effect("does not terminalize a provider-session open interruption", () =>

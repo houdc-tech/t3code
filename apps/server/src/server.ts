@@ -90,6 +90,7 @@ import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts"
 import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
 import { BUILT_IN_SOURCE_CONTROL_DRIVER_LIST } from "./sourceControl/sourceControlDefinitions.ts";
 import * as TextGeneration from "./textGeneration/TextGeneration.ts";
+import * as TextGenerators from "./textGeneration/TextGenerators.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as SecretResolver from "./secrets/SecretResolver.ts";
 import * as ProviderInstanceRegistryHydration from "./provider/ProviderInstanceRegistryHydration.ts";
@@ -139,6 +140,13 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import * as AgentCapabilityRegistry from "./autoOrchestration/AgentCapabilityRegistry.ts";
+import * as AutoOrchestrationStore from "./autoOrchestration/AutoOrchestrationStore.ts";
+import * as AutoRouter from "./autoOrchestration/AutoRouter.ts";
+import * as AutoStartupFallback from "./autoOrchestration/AutoStartupFallback.ts";
+import * as AutoTaskGraphWorker from "./autoOrchestration/AutoTaskGraphWorker.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as WorktreeIntegration from "./autoOrchestration/WorktreeIntegration.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
@@ -900,6 +908,16 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
+const layerAutoCapabilities = AgentCapabilityRegistry.layer.pipe(
+  Layer.provide(AutoOrchestrationStore.layer),
+);
+const layerAutoRouter = AutoRouter.layer.pipe(
+  Layer.provide(TextGenerators.layer),
+  Layer.provide(layerAutoCapabilities),
+  Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
+  Layer.provide(ProjectionStoreV2.layer),
+);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -926,12 +944,22 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    Ws.layer.pipe(Layer.provide(layerAutoRouter)),
     speechStreamRouteLayer,
   ),
   McpHttpServer.layer.pipe(
+    Layer.provide(layerAutoCapabilities),
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  AutoStartupFallback.layer.pipe(Layer.provide(layerAutoRouter)),
+  AutoTaskGraphWorker.layer.pipe(
+    Layer.provide(layerAutoRouter),
+    Layer.provide(AutoOrchestrationStore.layer),
+    Layer.provide(TextGenerators.layer),
+    Layer.provide(WorktreeIntegration.layer),
+    Layer.provide(IdAllocator.layer),
     Layer.provide(ProjectionStoreV2.layer),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.

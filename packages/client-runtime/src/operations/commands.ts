@@ -191,6 +191,7 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  readonly executionMode?: import("@t3tools/contracts").AutoRoutingPreference;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -827,6 +828,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
             };
     const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
       commandId,
+      ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
       ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
@@ -853,6 +855,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       {
         type: "message.dispatch",
         commandId,
+        ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
         createdBy: "user",
         creationSource: input.creationSource ?? "web",
         threadId: input.threadId,
@@ -890,6 +893,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     {
       type: "message.dispatch",
       commandId,
+      ...(input.executionMode === undefined ? {} : { executionMode: input.executionMode }),
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,

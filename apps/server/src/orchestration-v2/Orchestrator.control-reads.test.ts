@@ -50,6 +50,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 declare module "node:sqlite" {
@@ -78,6 +79,80 @@ const layerTest = Layer.mergeAll(
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: layerDatabase, runEffectWorker: false },
   ),
+);
+
+it.effect("admits local delegated work only within the depth and concurrency limits", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const rootId = ThreadId.make("thread:delegation-limits");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-delegation-limits"),
+      threadId: rootId,
+      projectId: ProjectId.make("project:delegation-limits"),
+      title: "Delegation limits",
+      modelSelection,
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("start-delegation-limits"),
+      threadId: rootId,
+      messageId: MessageId.make("message:delegation-limits"),
+      text: "Delegate the work",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const delegate = Effect.fnUntraced(function* (parentThreadId: ThreadId, key: string) {
+      const { runs } = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+      const run = runs[0]!;
+      return yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make(`delegate-limit:${key}`),
+        parentThreadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId!,
+        task: "Test delegation admission",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+    });
+    const results = yield* Effect.forEach(
+      ["a", "b", "c", "d"],
+      (key) => delegate(rootId, key).pipe(Effect.result),
+      { concurrency: "unbounded" },
+    );
+    assert.equal(results.filter(Result.isSuccess).length, 3);
+    const refused = results.find(Result.isFailure);
+    assert.include(userFacingDispatchErrorMessage(refused?.failure), "concurrent tasks: 3");
+    const accepted = ["a", "b", "c", "d"][results.findIndex(Result.isSuccess)]!;
+    assert.isTrue((yield* delegate(rootId, accepted)).replayed);
+
+    const child = (yield* projections.getThreadRecords(rootId, ["subagents"])).subagents[0]!
+      .childThreadId!;
+    yield* delegate(child, "nested");
+    const grandchild = (yield* projections.getThreadRecords(child, ["subagents"])).subagents[0]!
+      .childThreadId!;
+    assert.include(
+      userFacingDispatchErrorMessage(yield* delegate(grandchild, "too-deep").pipe(Effect.flip)),
+      "depth: 2",
+    );
+    assert.deepEqual(
+      (yield* projections.getThreadRecords(grandchild, ["subagents"])).subagents,
+      [],
+    );
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(

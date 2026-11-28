@@ -5713,5 +5713,20 @@
   "99451a5d2d40440f": "Återkallad av {by}.",
   "3ee30a50b70fffab": "Återkallad av {by}: {reason}",
   "201490988858b511": "återkallad av {by}",
-  "46d614fa7b4bf1e5": "Arbetsflödeskörningar"
+  "46d614fa7b4bf1e5": "Arbetsflödeskörningar",
+  "a72582ecf60db0bb": "Auto",
+  "8e406c01daf581fc": "Manuellt",
+  "1c755b153d0cbb82": "Automatiskt modellval",
+  "707bd6a72af054b2": "Körläge",
+  "6551f0dc7b277607": "Multiagent",
+  "ef9ab25a0ce34cac": "Av",
+  "a68fca460ecc1c00": "När koden ändras",
+  "5df837c01830b63e": "Alltid",
+  "275115fdc430b0a5": "Automatisk orkestrering",
+  "b556444d3facca8c": "Uppdatera de valda miljöerna för att konfigurera automatisk orkestrering.",
+  "3bfb7d6ec4576722": "Aktivera automatisk orkestrering",
+  "36245af5dbf2ac17": "Standardkörläge",
+  "6808fab622a869ba": "Tillåt delegering mellan leverantörer",
+  "ee3ad44af80695ab": "Försök igen innan prompten skickas",
+  "7189586225b2f2c8": "Oberoende granskning"
 }

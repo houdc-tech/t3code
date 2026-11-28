@@ -26,6 +26,10 @@ import {
   ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, ProviderRequestKind, RuntimeMode } from "./providerPolicy.ts";
+import {
+  AutoOrchestrationProviderProfile,
+  AutoOrchestrationQuotaState,
+} from "./autoOrchestration.ts";
 import { PullRequestState } from "./pullRequest.ts";
 import {
   ThreadLinkedPullRequest,
@@ -654,6 +658,7 @@ export type OrchestratorMcpCapabilitiesInput = typeof OrchestratorMcpCapabilitie
 export const OrchestratorMcpModelOption = Schema.Struct({
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
+  role: Schema.optionalKey(Schema.Literals(["reasoning", "mode"])),
   default: Schema.optional(ProviderOptionSelectionValue),
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
@@ -668,6 +673,9 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
       /** Omitted when it only restates the id. */
       label: Schema.optional(Schema.String),
       options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
+      /** The default context capacity if advertised by this model's catalog. */
+      contextWindowTokens: Schema.optionalKey(PositiveInt),
+      autoQuota: Schema.optionalKey(AutoOrchestrationQuotaState),
     }),
   ),
   /** Models left out of `models`: unlisted visible models, or matches past the cap with `search`. */
@@ -676,6 +684,7 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   canRunChildTask: Schema.Boolean,
   canRunCrossProviderChildTask: Schema.Boolean,
   constraints: Schema.Array(Schema.String),
+  autoOrchestration: Schema.optionalKey(AutoOrchestrationProviderProfile),
 });
 export type OrchestratorMcpProviderCapability = typeof OrchestratorMcpProviderCapability.Type;
 

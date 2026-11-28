@@ -2,14 +2,19 @@ import { remapComposerContextAttachments } from "@t3tools/shared/composerContext
 import { appendUserInputAttachmentPaths } from "../provider/userInputAttachments.ts";
 import {
   AuthProvidersManageScope,
+  CommandId,
+  type AutoRoutingPreference,
   type ChatAttachment,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
+import * as AutoRouter from "../autoOrchestration/AutoRouter.ts";
+import { RoutingDecisionForCommand } from "../autoOrchestration/routingDecision.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
@@ -122,6 +127,41 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
   return { ...command, attachments };
 });
 
+function canRoute(message: {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
+}) {
+  return message.attachments.length === 0 && !message.text.trimStart().startsWith("/");
+}
+
+function canRouteTurn(command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>) {
+  return (
+    command.guestMessageId === undefined &&
+    command.notification === undefined &&
+    command.sourcePlanRef === undefined &&
+    command.context === undefined &&
+    command.manualContinuationOfRunId === undefined &&
+    command.restartContinuationOfRunId === undefined &&
+    command.usageLimitContinuationOfRunId === undefined &&
+    command.steerFollowUpOfRunId === undefined &&
+    command.idleCompaction === undefined &&
+    command.deliveryIntent !== "steer" &&
+    command.deliveryIntent !== "restart" &&
+    (command.dispatchMode.type === "start_immediately" ||
+      command.dispatchMode.type === "queue_after_active") &&
+    canRoute(command)
+  );
+}
+
+const selectRoute = Effect.fn("ThreadMessageIntake.selectRoute")(function* (
+  input: Parameters<AutoRouter.AutoRouter["Service"]["select"]>[0],
+) {
+  const router = yield* Effect.serviceOption(AutoRouter.AutoRouter);
+  if (Option.isSome(router)) return yield* router.value.select(input);
+  if (input.preference === "auto")
+    return yield* new AutoRouter.AutoRoutingError({ reason: "unavailable" });
+});
+
 /**
  * `sender.managesProviders` is whether the caller holds `providers:manage`. RPC authorization
  * has already checked every command whose payload shows a provider sign-out; a queued edit
@@ -131,13 +171,42 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
   incoming: OrchestrationV2Command,
   sender: { readonly managesProviders: boolean },
 ) {
-  const command =
+  let command =
     incoming.type === "message.dispatch"
       ? yield* withGuestAttachments(incoming)
       : incoming.type === "queued-run.edit" && !sender.managesProviders
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  let routing: typeof RoutingDecisionForCommand.Service;
+  if (
+    command.type === "message.dispatch" &&
+    command.executionMode !== undefined &&
+    command.executionMode !== "manual" &&
+    (command.executionMode === "multi-agent" || canRouteTurn(command)) &&
+    !(yield* threads.hasReceipt(command.commandId))
+  ) {
+    if (!canRouteTurn(command))
+      return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
+    const shell = yield* threads.getThreadShell(command.threadId);
+    if (shell !== null && shell.activeRunId === null && shell.pendingRuntimeRequest === null) {
+      const selection = yield* selectRoute({
+        projectId: shell.projectId,
+        preference: command.executionMode,
+        text: command.text,
+        baseline: command.modelSelection ?? shell.modelSelection,
+        runtimeMode: shell.runtimeMode,
+        cwd: shell.worktreePath,
+      });
+      if (selection !== undefined) {
+        routing = { commandIds: [command.commandId], decision: selection.decision };
+        const { deliveryIntent: _intent, ...request } = command;
+        command = { ...request, modelSelection: selection.modelSelection };
+      }
+    } else if (command.executionMode === "multi-agent") {
+      return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
+    }
+  }
   if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
     const config = yield* ServerConfig.ServerConfig;
     const incomingByQuestionId = command.attachmentsByQuestionId;
@@ -263,6 +332,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         : {}),
     })
     .pipe(
+      Effect.provideService(RoutingDecisionForCommand, routing),
       Effect.tap((result) =>
         releaseUnusedClaims(
           claimed.claimedPaths,
@@ -294,13 +364,56 @@ export const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(functi
   );
 });
 
-export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(function* (
-  input: ThreadLaunch.ThreadLaunchInput,
-) {
+export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(function* ({
+  executionMode: preference,
+  ...incoming
+}: ThreadLaunch.ThreadLaunchInput & {
+  readonly executionMode?: AutoRoutingPreference;
+}) {
   const launches = yield* ThreadLaunch.ThreadLaunchService;
+  let input = incoming;
+  let routing: typeof RoutingDecisionForCommand.Service;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
+  if (
+    preference === "multi-agent" &&
+    (input.initialMessage === undefined ||
+      input.initialMessage.context !== undefined ||
+      !canRoute(input.initialMessage))
+  ) {
+    return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
+  }
+  if (
+    preference !== undefined &&
+    preference !== "manual" &&
+    input.initialMessage !== undefined &&
+    input.initialMessage.context === undefined &&
+    canRoute(input.initialMessage)
+  ) {
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
+    const receiptId = input.reuseExistingThread === true ? messageCommandId : input.commandId;
+    if (!(yield* threads.hasReceipt(receiptId))) {
+      const selection = yield* selectRoute({
+        projectId: input.projectId,
+        preference,
+        text: input.initialMessage.text,
+        baseline: input.modelSelection,
+        runtimeMode: input.runtimeMode,
+        cwd:
+          input.workspaceStrategy.type === "existing_worktree"
+            ? input.workspaceStrategy.worktreePath
+            : null,
+      });
+      if (selection !== undefined) {
+        input = { ...input, modelSelection: selection.modelSelection };
+        routing = { commandIds: [input.commandId, messageCommandId], decision: selection.decision };
+      }
+    }
+  }
   if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
-    return yield* launches.launch(input);
+    return yield* launches
+      .launch(input)
+      .pipe(Effect.provideService(RoutingDecisionForCommand, routing));
   }
   if (input.threadId === undefined) {
     return yield* new AttachmentClaims.AttachmentClaimError({

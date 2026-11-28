@@ -6,6 +6,7 @@
  * Each scenario is a "model"; each prompt plays the next recorded turn.
  * Unlike acp-replay-agent.ts, it does not assert the client's frames.
  */
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeReadline from "node:readline";
@@ -62,6 +63,11 @@ export const SCENARIOS = [
   {
     id: "multi-turn",
     name: "Multi turn",
+    file: `${FIXTURES}/multi_turn/registry_transcript.ndjson`,
+  },
+  {
+    id: "orchestration-output",
+    name: "Orchestration output",
     file: `${FIXTURES}/multi_turn/registry_transcript.ndjson`,
   },
   {
@@ -177,6 +183,47 @@ function permissionRejectedToolCallId(request: LogicalFrame, answer: unknown): s
   const chosen = params.options?.find((option) => option.optionId === outcome?.optionId);
   const rejected = outcome?.outcome !== "selected" || chosen?.kind.startsWith("reject") === true;
   return rejected ? params.toolCall?.toolCallId : undefined;
+}
+
+function submitOrchestrationOutput(prompt: unknown, cwd: string): void {
+  if (
+    !Array.isArray(prompt) ||
+    !prompt.some(
+      (block: unknown) =>
+        typeof block === "object" &&
+        block !== null &&
+        "text" in block &&
+        typeof block.text === "string" &&
+        block.text.includes("Submit the structured result with \x60t3_submit_output\x60."),
+    )
+  )
+    return;
+  const {
+    T3_ACP_MCP_NODE: node,
+    T3_ACP_MCP_ENTRYPOINT: entrypoint,
+    T3_ACP_MCP_ENDPOINT: endpoint,
+  } = process.env;
+  if (
+    node === undefined ||
+    endpoint === undefined ||
+    !["127.0.0.1", "localhost", "[::1]"].includes(new URL(endpoint).hostname)
+  ) {
+    throw new Error("The orchestration replay needs a local T3 tool session.");
+  }
+  const child = NodeChildProcess.spawnSync(
+    node,
+    [...(entrypoint === undefined ? [] : [entrypoint]), "acp-mcp-call", "t3_submit_output", "-"],
+    {
+      cwd,
+      timeout: 10_000,
+      stdio: ["pipe", "ignore", "ignore"],
+      input: JSON.stringify({
+        json: JSON.stringify({ passed: true, summary: "Verified structured replay output." }),
+      }),
+    },
+  );
+  if (child.status !== 0)
+    throw new Error("The orchestration replay's structured result was not accepted.");
 }
 
 function runAgent(): void {
@@ -336,6 +383,9 @@ function runAgent(): void {
         let ended: "cancelled" | undefined;
         try {
           if (turn !== undefined) ended = await playTurn(sessionId, turn, controller.signal);
+          if (session.model === "orchestration-output" && !ended && !controller.signal.aborted) {
+            submitOrchestrationOutput(params.prompt, session.cwd);
+          }
         } finally {
           session.cancel = undefined;
         }

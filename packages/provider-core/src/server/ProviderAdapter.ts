@@ -902,6 +902,8 @@ export class ProviderAdapterV2 extends Context.Service<
      * skips its own check, which only knows the version from the last status probe.
      */
     readonly checksVersionAtHandshake?: boolean;
+    /** An unopened adapter can supply MCP when it opens a T3-backed session. */
+    readonly provisionsMcpOnSessionOpen?: boolean;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

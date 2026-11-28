@@ -626,6 +626,7 @@ export function useThreadComposerState(input: {
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
+    executionMode?: import("@t3tools/contracts").AutoRoutingPreference,
   ) => {
     if (
       selectedThreadShell &&
@@ -911,6 +912,7 @@ export function useThreadComposerState(input: {
       attachments,
       context: draft.context,
       modelSelection,
+      ...(executionMode === undefined ? {} : { executionMode }),
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(compactBeforeSend

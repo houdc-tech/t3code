@@ -374,6 +374,12 @@ function markOpenCodeLegacy(
   });
 }
 
+function contextWindowMetadata(capacity: number | undefined) {
+  return capacity !== undefined && Number.isSafeInteger(capacity) && capacity > 0
+    ? { contextWindowTokens: capacity }
+    : {};
+}
+
 function flattenOpenCodeModels(
   input: Pick<OpenCodeRuntime.OpenCodeInventory, "providerList" | "agents">,
 ): ReadonlyArray<ServerProviderModel> {
@@ -399,6 +405,7 @@ function flattenOpenCodeModels(
           name,
           ...(subProvider ? { subProvider } : {}),
           isCustom: false,
+          ...contextWindowMetadata(model.limit?.input ?? model.limit?.context),
           capabilities: openCodeCapabilitiesForModel({
             providerID: provider.id,
             model,
@@ -531,6 +538,7 @@ export interface OpenCode2Model extends OpenCodeRelease {
   readonly name: string;
   readonly providerName?: string;
   readonly variants: ReadonlyArray<{ readonly id: string }>;
+  readonly contextWindowTokens?: number;
 }
 
 // Sub-provider names distinguish overlapping catalog entries.
@@ -552,6 +560,7 @@ const catalogFingerprint = (models: ReadonlyArray<OpenCode2Model>) =>
         model.id,
         model.name,
         model.providerName,
+        model.contextWindowTokens,
         model.variants.map((variant) => variant.id).toSorted(),
       ]),
     )
@@ -928,6 +937,7 @@ export function openCode2ProviderModels(
             name: model.name,
             ...(subProvider ? { subProvider } : {}),
             isCustom: false,
+            ...contextWindowMetadata(model.contextWindowTokens),
             capabilities: openCode2ModelCapabilities(model),
           },
           release: model,

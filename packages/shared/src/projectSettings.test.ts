@@ -37,6 +37,30 @@ describe("resolveSendEnvMode", () => {
 });
 
 describe("resolveProjectSettings", () => {
+  it("inherits, overrides, and resets auto orchestration settings", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.autoOrchestration;
+    const instanceId = ProviderInstanceId.make("custom-agent");
+    const global = {
+      ...defaults,
+      providerPolicies: { [instanceId]: { enabledForAuto: false, priority: 4 } },
+    };
+    const project = { ...defaults, delegation: { ...defaults.delegation, maxDepth: 1 } };
+    const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      autoOrchestration: global,
+      projectSettingsOverrides: { [projectId]: { autoOrchestration: project } },
+    });
+    expect(defaults.defaultExecutionMode).toBe("manual");
+    expect(resolveProjectSettings(settings, projectId).settings.autoOrchestration).toEqual(project);
+    expect(resolveProjectSettings(settings, otherProjectId).settings.autoOrchestration).toEqual(
+      global,
+    );
+    const reset = applyServerSettingsPatch(settings, {
+      autoOrchestration: defaults,
+      projectSettingsOverrides: { [projectId]: null },
+    });
+    expect(resolveProjectSettings(reset, projectId).settings.autoOrchestration).toEqual(defaults);
+  });
+
   it("ignores an override left undefined by a forward-compatible decode", () => {
     const resolved = resolveProjectSettings(
       {

@@ -229,6 +229,12 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import { assertDelegationAllowed } from "../autoOrchestration/DelegationGuardrails.ts";
+import {
+  AutoManagedTaskForCommand,
+  canFallbackFromStartup,
+  RoutingDecisionForCommand,
+} from "../autoOrchestration/routingDecision.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -686,6 +692,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "message.dispatch":
     case "notification.delivery.accept":
     case "prepared-run.release":
+    case "auto-graph.report":
     case "prepared-run.progress":
     case "prepared-run.fail":
     case "prepared-run.retry":
@@ -7316,6 +7323,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
   ) {
+    const routing = yield* RoutingDecisionForCommand;
+    const managedTask = yield* AutoManagedTaskForCommand;
+    const routingDecision =
+      routing?.commandIds.includes(command.commandId) === true ? routing.decision : undefined;
+    const autoRouting = {
+      ...(routingDecision === undefined ? {} : { autoRouting: routingDecision }),
+      ...(managedTask?.commandId === command.commandId ? { autoManagedTask: true as const } : {}),
+    };
+    const startupFallback = routingDecision?.previousRunId;
     // A compacted thread reads every run, but attempts, nodes, messages, provider turns and prompts
     // only for its recent runs and the runs this command names. An idle compaction reads in full:
     // its busy check below looks for a delegated result's message under any old run.
@@ -7326,6 +7342,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {
             keepRunIds: [
               command.manualContinuationOfRunId,
+              startupFallback,
               command.restartContinuationOfRunId,
               command.usageLimitContinuationOfRunId,
               command.steerFollowUpOfRunId,
@@ -7338,6 +7355,37 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    if (startupFallback !== undefined) {
+      const previous = latestExecutedRun(projection.runs);
+      const settings = yield* serverSettings.getSettings.pipe(mapDispatchError(command));
+      const policy =
+        settings.projectSettingsOverrides[projection.thread.projectId]?.autoOrchestration ??
+        settings.autoOrchestration;
+      const selectedInstance = command.modelSelection?.instanceId;
+      if (
+        !policy.enabled ||
+        !policy.fallbackOnStartupFailure ||
+        selectedInstance === undefined ||
+        selectedInstance === previous?.providerInstanceId ||
+        policy.providerPolicies[selectedInstance]?.enabledForAuto === false ||
+        previous?.id !== startupFallback ||
+        !canFallbackFromStartup(previous) ||
+        !modelSelectionsEqual(projection.thread.modelSelection, previous.modelSelection) ||
+        projection.thread.runtimeMode !== routing?.expectedRuntimeMode ||
+        projection.thread.archivedAt !== null ||
+        projection.thread.deletedAt !== null ||
+        projection.thread.settledOverride === "settled" ||
+        projection.thread.snoozedAt != null ||
+        projection.runs.some((run) => isActiveRun(run) || run.status === "queued") ||
+        projection.runtimeRequests.some((request) => request.status === "pending")
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The thread changed before the Auto startup fallback could begin.",
+        });
+      }
+    }
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8309,6 +8357,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
         providerThreadId: queuedProviderThread.id,
+        ...autoRouting,
         userMessageId: command.messageId,
         rootNodeId,
         activeAttemptId: attemptId,
@@ -8756,6 +8805,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rootNodeId,
         activeAttemptId: attemptId,
         status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
+        ...autoRouting,
         queuePosition: null,
         requestedAt: now,
         startedAt: null,
@@ -9588,6 +9638,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         mergeBackHandoff?.id ??
         legacyImportRecoveryHandoff?.id ??
         null,
+      ...autoRouting,
       ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
       ...(command.restartContinuationOfRunId === undefined
         ? {}
@@ -10108,6 +10159,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
+      const currentManagedTask = yield* AutoManagedTaskForCommand;
+      const managedTask =
+        currentManagedTask?.commandId === command.commandId ? currentManagedTask : undefined;
       if (
         parentRun === undefined ||
         !(isActiveRun(parentRun) || (yield* backgroundSubagentOutlivesRun(parentRun)))
@@ -10125,6 +10179,53 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent run ${command.parentRunId} is stopping.`,
         });
       }
+      if (
+        parentRun.autoManagedTask === true ||
+        (parentRun.autoRouting?.mode === "multi-agent") !== (managedTask !== undefined)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Only the Auto Orchestration scheduler may add work to this graph.",
+        });
+      }
+      if (
+        managedTask !== undefined &&
+        (parentProjection.thread.archivedAt !== null ||
+          parentProjection.thread.deletedAt !== null ||
+          parentProjection.thread.runtimeMode !== command.runtimeMode ||
+          parentProjection.thread.interactionMode !== command.interactionMode)
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The project's permissions or thread state changed before the worker could start.",
+        });
+      }
+      const settings = yield* serverSettings.getSettings.pipe(mapDispatchError(command));
+      const policy =
+        settings.projectSettingsOverrides[parentProjection.thread.projectId]?.autoOrchestration ??
+        settings.autoOrchestration;
+      if (
+        managedTask !== undefined &&
+        (!policy.enabled ||
+          policy.providerPolicies[command.modelSelection.instanceId]?.enabledForAuto === false ||
+          (!policy.allowCrossProviderDelegation &&
+            command.modelSelection.instanceId !== parentRun.providerInstanceId))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Auto Orchestration no longer allows that worker in this project.",
+        });
+      }
+      // Runs under the parent's dispatch lock so concurrent requests cannot share a slot.
+      yield* assertDelegationAllowed({
+        parent: parentProjection.thread,
+        limits: policy.delegation,
+        findAncestor: findThread,
+        loadUsage: projectionStore.getDelegationUsage(command.parentThreadId, parentRun.id),
+      }).pipe(mapDispatchError(command));
       const parentNode = parentProjection.nodes.find(
         (candidate) => candidate.id === command.parentNodeId,
       );
@@ -10204,6 +10305,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
+        ...(managedTask === undefined
+          ? {}
+          : { completionDelivery: { state: "disposed" as const, observedByRunId: null } }),
         status: "running",
         result: null,
         startedAt: now,
@@ -10302,6 +10406,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         senderThreadId: command.parentThreadId,
         messageId: childMessageId,
         text: command.task,
+        ...(managedTask === undefined ? {} : { outputSchema: managedTask.outputSchema }),
         attachments: [],
         modelSelection: command.modelSelection,
         dispatchMode:
@@ -12692,10 +12797,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
+    const { autoRouting: _priorRouting, ...manuallySelectedRun } = queuedRun;
     let updatedRun =
       command.modelSelection === undefined
         ? queuedRun
-        : { ...queuedRun, modelSelection, providerInstanceId: modelSelection.instanceId };
+        : { ...manuallySelectedRun, modelSelection, providerInstanceId: modelSelection.instanceId };
     if (
       updatedRun.steerWhenReadyRunId !== undefined &&
       (isSlashCommand({
@@ -12874,6 +12980,83 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     },
   );
+
+  const dispatchAutoGraphReport = Effect.fn("Orchestrator.dispatchAutoGraphReport")(function* (
+    command: Extract<OrchestrationV2InternalCommand, { readonly type: "auto-graph.report" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const run = yield* projectionStore
+      .getRun(command.threadId, command.runId)
+      .pipe(mapDispatchError(command));
+    if (
+      run?.autoRouting?.mode !== "multi-agent" ||
+      run.status !== "starting" ||
+      run.rootNodeId === null
+    )
+      return;
+    const records = yield* projectionStore
+      .getRunProviderRecords(command.threadId, run.id, run.rootNodeId)
+      .pipe(mapDispatchError(command));
+    const root = records.nodes.find((node) => node.id === run.rootNodeId);
+    const attempt = records.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+    const stopped = yield* stopReachedRun(command, command.threadId, run.id);
+    const status =
+      command.status === undefined ? undefined : stopped ? "cancelled" : command.status;
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    const common = {
+      threadId: command.threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      occurredAt: now,
+    };
+    yield* emitEvent({
+      ...common,
+      type: "turn-item.updated",
+      payload: {
+        id: idAllocator.derive.runSignalTurnItem({
+          runId: run.id,
+          signal: status === undefined ? "auto-graph-plan" : "auto-graph-finished",
+        }),
+        threadId: command.threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* projectionStore
+          .getNextTurnItemOrdinal(command.threadId)
+          .pipe(mapDispatchError(command)),
+        status: "completed",
+        title: status === undefined ? "Auto Orchestration plan" : "Auto Orchestration",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "system_notice",
+        level: status === "failed" ? "warning" : "info",
+        message: stopped ? "Auto Orchestration stopped." : command.summary,
+      },
+    });
+    if (status === undefined) return;
+    if (attempt !== undefined)
+      yield* emitEvent({
+        ...common,
+        type: "run-attempt.updated",
+        payload: { ...attempt, status, completedAt: now },
+      });
+    if (root !== undefined)
+      yield* emitEvent({
+        ...common,
+        type: "node.updated",
+        payload: { ...root, status, completedAt: now },
+      });
+    yield* emitEvent({
+      ...common,
+      type: "run.updated",
+      payload: { ...run, status, completedAt: now },
+    });
+  });
 
   const dispatchPreparedRunRelease = Effect.fn("Orchestrator.dispatchPreparedRunRelease")(
     function* (
@@ -16330,6 +16513,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "prepared-run.release":
         yield* dispatchPreparedRunRelease(command, events, effects);
         break;
+      case "auto-graph.report":
+        yield* dispatchAutoGraphReport(command, events);
+        break;
       case "prepared-run.progress":
         yield* dispatchPreparedRunProgress(command, events);
         break;
@@ -16544,6 +16730,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       default:
         return yield* dispatchUnsupported(command);
     }
+    const routing = yield* RoutingDecisionForCommand;
+    if (routing?.commandIds.includes(command.commandId) === true) {
+      const pending = yield* Ref.get(events);
+      const created = pending.find(
+        (event) => event.type === "run.created" && event.payload.autoRouting !== undefined,
+      );
+      if (created?.type === "run.created") {
+        const run = created.payload;
+        const selection = run.modelSelection;
+        const reasons = {
+          current_model: "Kept the current model for this task.",
+          task_preference: "Matched a configured task preference.",
+          provider_priority: "Selected an eligible model by provider priority.",
+          quota_fallback: "The previous model's quota was exhausted or cooling down.",
+          startup_fallback:
+            "The first provider session could not open. The prompt had not been sent.",
+        } as const;
+        const projected = yield* projectionStore
+          .getNextTurnItemOrdinal(run.threadId)
+          .pipe(mapDispatchError(command));
+        const lastPending = pending.reduce(
+          (last, event) =>
+            event.type === "turn-item.updated" && event.threadId === run.threadId
+              ? Math.max(last, event.payload.ordinal)
+              : last,
+          0,
+        );
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "turn-item.updated",
+          threadId: run.threadId,
+          runId: run.id,
+          occurredAt: created.occurredAt,
+          payload: {
+            id: idAllocator.derive.runSignalTurnItem({
+              runId: run.id,
+              signal: "auto-model-selected",
+            }),
+            threadId: run.threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: run.providerThreadId,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: Math.max(projected, lastPending + 1),
+            status: "completed",
+            title: routing.decision.mode === "multi-agent" ? "Multi-Agent" : "Auto model selected",
+            startedAt: created.occurredAt,
+            completedAt: created.occurredAt,
+            updatedAt: created.occurredAt,
+            type: "system_notice",
+            level: "info",
+            message:
+              routing.decision.mode === "multi-agent"
+                ? "Planning the work. Worker assignments will appear below."
+                : `${selection.model} (${selection.instanceId}). ${reasons[routing.decision.reason]}`,
+          },
+        });
+      }
+    }
     return {
       events: yield* Ref.get(events),
       effects: yield* Ref.get(effects),
@@ -16666,6 +16915,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           planned.events.length > 0 ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
+          command.type === "auto-graph.report" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.

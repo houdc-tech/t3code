@@ -399,6 +399,7 @@ export function applyServerSettingsPatch(
     providerHealthRefreshInterval,
     backgroundActivityProfile,
     backgroundActivity,
+    autoOrchestration,
     worktreeCleanup: worktreeCleanupPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
@@ -505,6 +506,7 @@ export function applyServerSettingsPatch(
   const nextWithReplacementsBase = {
     ...next,
     favorites,
+    ...(autoOrchestration === undefined ? {} : { autoOrchestration }),
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined
       ? {}

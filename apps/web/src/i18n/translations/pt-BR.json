@@ -13024,5 +13024,20 @@
       "v": "v"
     },
     " mais em Itens vinculados"
-  ]
+  ],
+  "a72582ecf60db0bb": "Automático",
+  "8e406c01daf581fc": "Manual",
+  "1c755b153d0cbb82": "Seleção automática de modelo",
+  "707bd6a72af054b2": "Modo de execução",
+  "6551f0dc7b277607": "Multiagente",
+  "ef9ab25a0ce34cac": "Desativado",
+  "a68fca460ecc1c00": "Quando o código mudar",
+  "275115fdc430b0a5": "Orquestração automática",
+  "b4ddace33e032e40": "Escolha como encaminhar e revisar novas solicitações.",
+  "b556444d3facca8c": "Atualize os ambientes selecionados para configurar a orquestração automática.",
+  "3bfb7d6ec4576722": "Ativar orquestração automática",
+  "36245af5dbf2ac17": "Modo de execução padrão",
+  "6808fab622a869ba": "Permitir delegação entre provedores",
+  "ee3ad44af80695ab": "Tentar novamente antes de enviar o prompt",
+  "7189586225b2f2c8": "Revisão independente"
 }

@@ -39,6 +39,7 @@ import { createDebugLogger } from "../lib/debugLog";
 import type { DraftComposerAttachment } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildProjectThreadStartTurnInput } from "../lib/projectThreadStartTurn";
+import { usesAutoRoutingByDefault } from "@t3tools/shared/projectSettings";
 import { serializeComposerMessageForServer, uploadedComposerContext } from "../lib/composerContext";
 import { prepareTurnAttachments } from "../lib/attachmentUpload";
 import { randomHex } from "../lib/uuid";
@@ -1009,6 +1010,11 @@ export function createThreadOutboxDelivery(): {
       input: {
         commandId: queuedMessage.commandId,
         creationSource: "mobile",
+        ...(queuedMessage.executionMode !== undefined
+          ? { executionMode: queuedMessage.executionMode }
+          : usesAutoRoutingByDefault(currentConfig.settings, thread.projectId)
+            ? { executionMode: "inherit" as const }
+            : {}),
         threadId: queuedMessage.threadId,
         message: {
           messageId: queuedMessage.messageId,
@@ -1184,6 +1190,11 @@ export function createThreadOutboxDelivery(): {
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
       input: buildProjectThreadStartTurnInput({
+        ...(queuedMessage.executionMode !== undefined
+          ? { executionMode: queuedMessage.executionMode }
+          : usesAutoRoutingByDefault(currentConfig.settings, creation.projectId)
+            ? { executionMode: "inherit" as const }
+            : {}),
         projectId: creation.projectId,
         projectCwd,
         threadId: queuedMessage.threadId,

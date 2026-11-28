@@ -2360,6 +2360,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         models: [
           model("gpt-6", {
             name: "Sol",
+            contextWindowTokens: 128_000,
             capabilities: {
               optionDescriptors: [
                 {
@@ -2511,24 +2512,27 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
-    it.effect("describes models by id, distinct label, and option values", () =>
-      Effect.gen(function* () {
-        const codex = (yield* capabilitiesWith()).providers[0];
-        assert.deepEqual(codex?.models.slice(0, 4), [
-          {
-            id: "gpt-6",
-            label: "Sol",
-            options: [
-              { id: "effort", values: ["low", "high"], default: "high" },
-              { id: "fastMode", values: [false, true] },
-              { id: "agent", values: ["build"], default: "build" },
-            ],
-          },
-          { id: "gpt-4" },
-          { id: "gpt-3" },
-          { id: "my-alpha" },
-        ]);
-      }),
+    it.effect(
+      "describes models with their known context capacity and leaves unknown limits unset",
+      () =>
+        Effect.gen(function* () {
+          const codex = (yield* capabilitiesWith()).providers[0];
+          assert.deepEqual(codex?.models.slice(0, 4), [
+            {
+              id: "gpt-6",
+              label: "Sol",
+              contextWindowTokens: 128_000,
+              options: [
+                { id: "effort", values: ["low", "high"], default: "high" },
+                { id: "fastMode", values: [false, true] },
+                { id: "agent", values: ["build"], default: "build" },
+              ],
+            },
+            { id: "gpt-4" },
+            { id: "gpt-3" },
+            { id: "my-alpha" },
+          ]);
+        }),
     );
   });
 

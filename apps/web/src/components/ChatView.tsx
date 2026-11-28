@@ -131,7 +131,10 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import {
+  autoRoutingSettingsForProject,
+  resolveProjectSettings,
+} from "@t3tools/shared/projectSettings";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
@@ -1350,6 +1353,25 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const [executionOverride, setExecutionOverride] = useState<{
+    key: string;
+    mode: import("@t3tools/contracts").ExecutionMode;
+  } | null>(null);
+  const autoSettings =
+    activeProject && serverConfig?.environment.capabilities.autoRouting === true
+      ? autoRoutingSettingsForProject(serverConfig.settings, activeProject.id)
+      : undefined;
+  const supportsMultiAgent = serverConfig?.environment.capabilities.multiAgentRouting === true;
+  const configuredExecutionMode =
+    autoSettings?.enabled !== true
+      ? undefined
+      : executionOverride?.key === routeThreadKey
+        ? executionOverride.mode
+        : autoSettings.defaultExecutionMode;
+  const executionMode =
+    configuredExecutionMode === "multi-agent" && !supportsMultiAgent
+      ? "manual"
+      : configuredExecutionMode;
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -3142,6 +3164,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const { onSend, captureDetachedSend } = useComposerSend({
     environmentId,
+    executionMode,
     routeThreadKey,
     currentRouteThreadKeyRef,
     draftId,
@@ -3868,6 +3891,16 @@ export default function ChatView(props: ChatViewProps) {
                             {!composerMounted ? null : (
                               <ChatComposer
                                 canOperateThread={canOperateThread}
+                                executionRouting={
+                                  executionMode === undefined
+                                    ? undefined
+                                    : {
+                                        mode: executionMode,
+                                        supportsMultiAgent,
+                                        onChange: (mode) =>
+                                          setExecutionOverride({ key: routeThreadKey, mode }),
+                                      }
+                                }
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={

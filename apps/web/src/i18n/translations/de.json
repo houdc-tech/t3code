@@ -13024,5 +13024,20 @@
       "v": "v"
     },
     " weitere unter Verknüpfte Elemente"
-  ]
+  ],
+  "a72582ecf60db0bb": "Automatisch",
+  "8e406c01daf581fc": "Manuell",
+  "1c755b153d0cbb82": "Automatische Modellauswahl",
+  "707bd6a72af054b2": "Ausführungsmodus",
+  "6551f0dc7b277607": "Multi-Agent",
+  "ef9ab25a0ce34cac": "Aus",
+  "a68fca460ecc1c00": "Bei Codeänderungen",
+  "275115fdc430b0a5": "Automatische Orchestrierung",
+  "b4ddace33e032e40": "Wähle, wie neue Anfragen weitergeleitet und geprüft werden.",
+  "b556444d3facca8c": "Aktualisiere die ausgewählten Umgebungen, um die automatische Orchestrierung zu konfigurieren.",
+  "3bfb7d6ec4576722": "Automatische Orchestrierung aktivieren",
+  "36245af5dbf2ac17": "Standard-Ausführungsmodus",
+  "6808fab622a869ba": "Anbieterübergreifende Delegation erlauben",
+  "ee3ad44af80695ab": "Vor dem Senden der Eingabe erneut versuchen",
+  "7189586225b2f2c8": "Unabhängige Prüfung"
 }

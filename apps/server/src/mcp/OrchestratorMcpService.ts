@@ -73,6 +73,7 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@t3tools/shared/threadPullRequests";
+import * as AgentCapabilityRegistry from "../autoOrchestration/AgentCapabilityRegistry.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -394,6 +395,7 @@ function capabilityModelOption(descriptor: ProviderOptionDescriptor): Orchestrat
   const defaultValue = getProviderOptionCurrentValue(descriptor);
   return {
     id: descriptor.id,
+    ...(descriptor.role === undefined ? {} : { role: descriptor.role }),
     values:
       descriptor.type === "boolean" ? [false, true] : descriptor.options.map((choice) => choice.id),
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
@@ -1365,6 +1367,9 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const agentCapabilityRegistry = yield* Effect.serviceOption(
+    AgentCapabilityRegistry.AgentCapabilityRegistry,
+  );
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2846,8 +2851,26 @@ const make = Effect.gen(function* () {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
+      const autoSettings = resolveProjectSettings(settings, parent?.thread.projectId ?? null)
+        .settings.autoOrchestration;
+      const quotaSnapshot = Option.isSome(agentCapabilityRegistry)
+        ? yield* agentCapabilityRegistry.value.quotaSnapshot
+        : { nowMs: yield* Clock.currentTimeMillis, sources: [], cooldowns: new Map() };
       const inherited = parent?.thread.modelSelection;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+      const providerCapabilities = Option.isSome(agentCapabilityRegistry)
+        ? yield* Effect.forEach(
+            providers,
+            (provider) =>
+              orchestrationCapableInstanceIds.has(provider.instanceId)
+                ? providerAdapters.get(provider.instanceId).pipe(
+                    Effect.flatMap(AgentCapabilityRegistry.supportsMcpForNewSession),
+                    Effect.orElseSucceed(() => null),
+                  )
+                : Effect.succeed(null),
+            { concurrency: 4 },
+          )
+        : [];
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
@@ -2862,7 +2885,7 @@ const make = Effect.gen(function* () {
           ) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
-        providers: providers.map((provider) => {
+        providers: providers.map((provider, index) => {
           // Snapshots list instances any project enables; delegate_task checks the caller's project.
           const enabledForCaller =
             parent === undefined ||
@@ -2887,18 +2910,40 @@ const make = Effect.gen(function* () {
                   favorite.provider === provider.instanceId && favorite.model === model.slug,
               ),
           });
+          const autoOrchestration = AgentCapabilityRegistry.providerProfile({
+            provider,
+            settings: autoSettings,
+            enabledForProject: resolveProjectProviderInstanceEnabled(
+              settings,
+              parent?.thread.projectId ?? null,
+              provider.instanceId,
+            ),
+            hasAdapter: orchestrationCapableInstanceIds.has(provider.instanceId),
+            supportsMcpTools: providerCapabilities[index] ?? null,
+            quota: quotaSnapshot,
+          });
           return {
             providerInstanceId: provider.instanceId,
             driverKind: provider.driver,
             displayName: provider.displayName ?? null,
+            autoOrchestration,
             models: listed.map((model) => {
               const options = model.capabilities?.optionDescriptors ?? [];
+              const autoQuota = AgentCapabilityRegistry.quotaState(
+                provider,
+                quotaSnapshot,
+                model.slug,
+              );
               return {
                 id: model.slug,
                 ...(model.name.toLowerCase() === model.slug.toLowerCase()
                   ? {}
                   : { label: model.name }),
                 ...(options.length === 0 ? {} : { options: options.map(capabilityModelOption) }),
+                ...(model.contextWindowTokens === undefined
+                  ? {}
+                  : { contextWindowTokens: model.contextWindowTokens }),
+                ...(autoQuota.status === "unknown" ? {} : { autoQuota }),
               };
             }),
             ...(omitted === 0 ? {} : { omittedModels: omitted }),

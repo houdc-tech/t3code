@@ -40,7 +40,10 @@ import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
 // Model and effort share one trigger; it stays filled while its popup is open.
 const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-foreground";
 
+import { nextExecutionMode } from "@t3tools/shared/projectSettings";
+
 export function ComposerControlsBar(props: {
+  executionRouting?: ChatComposerProps["executionRouting"];
   environmentId: EnvironmentId;
   workspaceCwd: string | null;
   routeKind: ChatComposerProps["routeKind"];
@@ -266,6 +269,37 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {props.executionRouting && multipleModelSelections === null ? (
+        <ComposerControl
+          type="button"
+          aria-pressed={
+            props.executionRouting.supportsMultiAgent
+              ? undefined
+              : props.executionRouting.mode === "auto"
+          }
+          aria-label={
+            props.executionRouting.supportsMultiAgent
+              ? gt("Execution mode")
+              : gt("Automatic model selection")
+          }
+          disabled={isSendBusy}
+          onClick={() =>
+            props.executionRouting?.onChange(
+              nextExecutionMode(
+                props.executionRouting.mode,
+                props.executionRouting.supportsMultiAgent,
+              ),
+            )
+          }
+          className="shrink-0"
+        >
+          {props.executionRouting.mode === "multi-agent"
+            ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+            : props.executionRouting.mode === "auto"
+              ? gt("Auto", { $context: "automatic model selection" })
+              : gt("Manual", { $context: "manual model selection" })}
+        </ComposerControl>
+      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

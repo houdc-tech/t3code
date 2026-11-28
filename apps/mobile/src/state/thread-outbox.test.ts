@@ -112,6 +112,16 @@ function queuedMessage(input: {
 }
 
 describe("thread outbox", () => {
+  it("preserves an explicit Manual or Auto choice until offline delivery", () => {
+    for (const executionMode of ["manual", "auto"] as const) {
+      const message = {
+        ...queuedMessage({ messageId: executionMode, createdAt: "2026-11-27T00:00:00.000Z" }),
+        executionMode,
+      };
+      expect(decodeQueuedThreadMessage(encodeQueuedThreadMessage(message))).toEqual(message);
+    }
+  });
+
   it("retains structured context through a persisted offline queue round trip", () => {
     const message: QueuedThreadMessage = {
       ...queuedMessage({ messageId: "context-message", createdAt: "2026-09-06T12:00:00.000Z" }),

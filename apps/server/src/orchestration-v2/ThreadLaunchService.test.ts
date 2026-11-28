@@ -10,6 +10,13 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
+import * as AutoRouter from "../autoOrchestration/AutoRouter.ts";
+import * as AutoOrchestrationStore from "../autoOrchestration/AutoOrchestrationStore.ts";
+import * as AutoStartupFallback from "../autoOrchestration/AutoStartupFallback.ts";
+import * as AutoTaskGraphWorker from "../autoOrchestration/AutoTaskGraphWorker.ts";
+import * as WorktreeIntegration from "../autoOrchestration/WorktreeIntegration.ts";
+import * as EventSink from "./EventSink.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
@@ -19,6 +26,7 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  EventId,
   GitCommandError,
   MessageId,
   RunId,
@@ -46,6 +54,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -338,6 +347,7 @@ function makeHarness(options: HarnessOptions = {}) {
     ),
   );
   return {
+    layerOrchestrator,
     layer: Layer.mergeAll(
       layerLaunch,
       layerRegistry,
@@ -2745,6 +2755,295 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
       launched.projection.providerThreads[0]?.id,
     );
   }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect.each(["complete", "repair", "stop", "restart"] as const)(
+  "runs isolated Multi-Agent work with independent review (%s)",
+  (scenario) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const published = yield* Ref.make(false);
+      const checkedOut = yield* Ref.make<ReadonlyArray<boolean | undefined>>([]);
+      const workerLayer = AutoTaskGraphWorker.layer.pipe(
+        Layer.provide(AutoOrchestrationStore.layerDatabase(path.join(directory, "graph.sqlite"))),
+      );
+      const dependencies = Layer.mergeAll(
+        ProjectionStore.layer,
+        NodeCrypto.layer,
+        Layer.mock(GitVcsDriver.GitVcsDriver)({
+          resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
+        }),
+        Layer.mock(TextGenerators.TextGenerators)({}),
+        Layer.succeed(WorktreeIntegration.WorktreeIntegration, {
+          integrate: (input) =>
+            Ref.update(checkedOut, (items) => [...items, input.readOnly]).pipe(
+              Effect.as(input.target),
+            ),
+          publish: () => Ref.set(published, true),
+        }),
+        IdAllocator.layer,
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-graph-test-" }).pipe(
+          Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+        ),
+      ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+      const router = AutoRouter.AutoRouter.of({
+        select: (input) =>
+          Effect.succeed({
+            modelSelection,
+            decision: {
+              taskType: input.workerTaskType ?? "code_edit",
+              reason: "current_model",
+              ...(input.preference === "multi-agent" ? { mode: "multi-agent" as const } : {}),
+            },
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const events = yield* EventSink.EventSinkV2;
+        const testScope = yield* Scope.Scope;
+        const startWorker = Effect.fnUntraced(function* () {
+          const workerScope = yield* Scope.fork(testScope);
+          yield* Layer.buildWithScope(Layer.fresh(workerLayer), workerScope);
+          return workerScope;
+        });
+        const workerScope = yield* startWorker();
+        const input = launchInput({
+          command: "command:launch:graph",
+          thread: "thread:launch:graph",
+          message: "Implement the change",
+        });
+        const root = yield* ThreadMessageIntake.launchThread({
+          ...input,
+          executionMode: "multi-agent",
+        });
+        assert.equal(root.projection.runs[0]?.autoRouting?.mode, "multi-agent");
+        const seen = new Set<RunId>();
+        const nextTask = Effect.fnUntraced(function* () {
+          const event = Option.getOrThrow(
+            yield* threads.streamStoredEvents.pipe(
+              Stream.map((record) => record.event),
+              Stream.filter(
+                (event) =>
+                  (event.type === "run.updated" || event.type === "run.created") &&
+                  event.payload.status === "starting" &&
+                  event.payload.autoManagedTask === true &&
+                  !seen.has(event.payload.id),
+              ),
+              Stream.runHead,
+            ),
+          );
+          if (event.type !== "run.created" && event.type !== "run.updated")
+            return yield* Effect.die("Expected a worker run");
+          seen.add(event.payload.id);
+          return event;
+        });
+        const finishTask = Effect.fnUntraced(function* (
+          event: Effect.Success<ReturnType<typeof nextTask>>,
+          passed: boolean,
+        ) {
+          const run = event.payload;
+          const now = yield* DateTime.now;
+          assert.isDefined(run.outputSchema);
+          yield* events.write({
+            commandId: CommandId.make(`fixture:graph-complete:${run.id}`),
+            events: [
+              {
+                ...event,
+                id: EventId.make(`fixture:graph-complete:${run.id}`),
+                type: "run.updated",
+                payload: {
+                  ...run,
+                  status: "completed",
+                  completedAt: now,
+                  output: {
+                    value: {
+                      passed,
+                      summary: passed ? "Verified" : "The tests found a missing check.",
+                    },
+                    submittedAt: DateTime.formatIso(now),
+                  },
+                },
+              },
+            ],
+          });
+          return run;
+        });
+        const editEvent = yield* nextTask();
+        if (scenario === "stop") {
+          yield* threads.interruptThread({
+            projectId,
+            threadId: root.threadId,
+            commandId: CommandId.make("fixture:stop-graph"),
+          });
+          const worker = yield* threads.waitForThread({
+            threadId: editEvent.threadId,
+            projectId,
+            runId: editEvent.payload.id,
+            timeoutMs: 5_000,
+          });
+          const stopped = yield* threads.waitForThread({
+            threadId: root.threadId,
+            projectId,
+            timeoutMs: 5_000,
+          });
+          assert.include(["cancelled", "interrupted"], worker.run?.status);
+          assert.include(["cancelled", "interrupted"], stopped.run?.status);
+          assert.isFalse(yield* Ref.get(published));
+          return;
+        }
+        if (scenario === "restart") yield* Scope.close(workerScope, Exit.void);
+        const edit = yield* finishTask(editEvent, true);
+        if (scenario === "restart") yield* startWorker();
+        assert.isFalse(yield* Ref.get(published));
+        const review = yield* finishTask(yield* nextTask(), scenario !== "repair");
+        assert.notEqual(review.threadId, edit.threadId);
+        if (scenario === "repair") {
+          assert.isFalse(yield* Ref.get(published));
+          yield* finishTask(yield* nextTask(), true);
+          yield* finishTask(yield* nextTask(), true);
+        }
+        const accepted = yield* threads.waitForThread({
+          threadId: root.threadId,
+          projectId,
+          timeoutMs: 5_000,
+        });
+        assert.equal(accepted.run?.status, "completed");
+        assert.isTrue(yield* Ref.get(published));
+        assert.deepEqual(
+          yield* Ref.get(checkedOut),
+          scenario === "repair" ? [false, true, false, true] : [false, true],
+        );
+        const projection = yield* threads.getThreadProjection(root.threadId);
+        assert.equal(projection.subagents.length, scenario === "repair" ? 4 : 2);
+        assert.equal(harness.createWorktree.mock.calls.length, scenario === "repair" ? 4 : 2);
+        assert.isTrue(
+          projection.subagents.every((child) => child.completionDelivery?.state === "disposed"),
+        );
+      }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
+    }).pipe(Effect.provide(NodeServices.layer));
+  },
+);
+
+it.effect(
+  "retries an unopened Auto session on another provider without restarting the source run",
+  () => {
+    const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+    const layerFiles = ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-auto-startup-fallback-",
+    }).pipe(Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+    const router = AutoRouter.AutoRouter.of({
+      select: (selection) =>
+        Effect.succeed({
+          modelSelection:
+            selection.startupFallbackFrom === undefined ? modelSelection : claudeModelSelection,
+          decision: { taskType: "code_edit", reason: "current_model" },
+        }),
+    });
+    const layer = AutoStartupFallback.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator, layerFiles)),
+      Layer.provideMerge(Layer.succeed(AutoRouter.AutoRouter, router)),
+    );
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const events = yield* EventSink.EventSinkV2;
+      const launched = yield* ThreadMessageIntake.launchThread({
+        ...launchInput({
+          command: "command:launch:auto-startup",
+          thread: "thread:launch:auto-startup",
+          message: "Fix the tests",
+        }),
+        executionMode: "auto",
+      });
+      const sourceId = launched.projection.runs[0]!.id;
+      const from = threads
+        .streamStoredEventsFrom({ threadId: launched.threadId })
+        .pipe(Stream.map((record) => record.event));
+      const starting = Option.getOrThrow(
+        yield* from.pipe(
+          Stream.filter(
+            (event) =>
+              (event.type === "run.created" || event.type === "run.updated") &&
+              event.payload.id === sourceId &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (starting.type !== "run.created" && starting.type !== "run.updated")
+        return yield* Effect.die("Expected a starting run");
+      const ended = yield* DateTime.now;
+      yield* events.write({
+        commandId: CommandId.make("fixture:open-failed"),
+        events: [
+          {
+            ...starting,
+            id: EventId.make("fixture:open-failed"),
+            type: "run.updated",
+            occurredAt: ended,
+            payload: {
+              ...starting.payload,
+              status: "failed",
+              completedAt: ended,
+              autoStartupFailure: true,
+            },
+          },
+        ],
+      });
+      const switched = Option.getOrThrow(
+        yield* from.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.created" && event.payload.autoRouting?.previousRunId === sourceId,
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (switched.type !== "run.created") return yield* Effect.die("Expected the fallback run");
+      assert.deepEqual(switched.payload.modelSelection, claudeModelSelection);
+      const projection = yield* threads.getThreadProjection(launched.threadId);
+      assert.equal(projection.runs.find((run) => run.id === sourceId)?.status, "failed");
+      assert.equal(
+        projection.messages.find((message) => message.id === switched.payload.userMessageId)?.text,
+        "Fix the tests",
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("persists the chosen model and Auto decision on the launch's first run", () => {
+  const harness = makeHarness();
+  const layerFiles = ServerConfig.layerTest(process.cwd(), {
+    prefix: "t3-auto-routing-launch-",
+  }).pipe(Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+  return Effect.gen(function* () {
+    const calls = yield* Ref.make(0);
+    const routedModel = { ...modelSelection, model: "fixture-routed-model" };
+    const decision = { taskType: "debug", reason: "quota_fallback" } as const;
+    const router = AutoRouter.AutoRouter.of({
+      select: () =>
+        Ref.update(calls, (count) => count + 1).pipe(
+          Effect.as({ modelSelection: routedModel, decision }),
+        ),
+    });
+    const launch = ThreadMessageIntake.launchThread({
+      ...launchInput({
+        command: "command:launch:auto-route",
+        thread: "thread:launch:auto-route",
+        message: "Fix it",
+      }),
+      executionMode: "auto",
+    }).pipe(Effect.provideService(AutoRouter.AutoRouter, router));
+    const created = yield* launch;
+    assert.deepEqual(created.projection.runs[0]?.modelSelection, routedModel);
+    assert.deepEqual(created.projection.runs[0]?.autoRouting, decision);
+    const replay = yield* launch;
+    assert.equal(replay.projection.runs.length, 1);
+    assert.deepEqual(replay.projection.runs[0]?.autoRouting, decision);
+    assert.equal(yield* Ref.get(calls), 1);
+  }).pipe(Effect.provide(Layer.merge(harness.layer, layerFiles)));
 });
 
 it.effect("shared intake preserves durable attachment bytes after a lost launch result", () => {

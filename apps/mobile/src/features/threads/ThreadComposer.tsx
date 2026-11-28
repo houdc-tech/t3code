@@ -10,6 +10,8 @@ import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/at
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
   AuthOrchestrationOperateScope,
+  type AutoRoutingPreference,
+  type ExecutionMode,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ChatAttachment,
@@ -19,6 +21,7 @@ import {
   type ServerConfig as T3ServerConfig,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
+import { autoRoutingSettingsForProject, nextExecutionMode } from "@t3tools/shared/projectSettings";
 import {
   collectProviderUsageLimits,
   hasProviderUsageLimits,
@@ -188,6 +191,7 @@ export interface ThreadComposerProps {
   readonly onSendMessage: (
     followUp?: ActiveTurnComposerAction,
     stillSendable?: () => boolean,
+    executionMode?: AutoRoutingPreference,
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
@@ -368,6 +372,26 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   };
   const { onSendMessage, onChangeDraftMessage, onShowUsageLimits } = props;
+  const [executionOverride, setExecutionOverride] = useState<{
+    key: string;
+    mode: ExecutionMode;
+  } | null>(null);
+  const autoSettings =
+    props.serverConfig?.environment.capabilities.autoRouting === true
+      ? autoRoutingSettingsForProject(props.serverConfig.settings, props.selectedThread.projectId)
+      : undefined;
+  const supportsMultiAgent =
+    props.serverConfig?.environment.capabilities.multiAgentRouting === true;
+  const configuredExecutionMode =
+    autoSettings?.enabled !== true
+      ? undefined
+      : executionOverride?.key === composerDraftKey
+        ? executionOverride.mode
+        : autoSettings.defaultExecutionMode;
+  const executionMode =
+    configuredExecutionMode === "multi-agent" && !supportsMultiAgent
+      ? "manual"
+      : configuredExecutionMode;
   const usageLimitsOffered =
     selectedProviderStatus !== null &&
     hasProviderUsageLimits(
@@ -577,7 +601,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         )
       );
     };
-    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable));
+    const sent = await settlePromise(() => onSendMessage(followUp, stillSendable, executionMode));
     inFlightThreadIdsRef.current.delete(threadKey);
     if (AsyncResult.isFailure(sent)) {
       console.error("[composer] send failed", squashAtomCommandFailure(sent));
@@ -688,7 +712,13 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
 
   const modelControl = (
     // Only the expanded label can truncate; shrinking the icon-only control clips the icon.
-    <View className={compactEditor.isExpanded ? "min-w-0 shrink" : "shrink-0"}>
+    <View
+      className={
+        compactEditor.isExpanded
+          ? "min-w-0 shrink flex-row items-center gap-1"
+          : "shrink-0 flex-row items-center gap-1"
+      }
+    >
       <ComposerModelControl
         size={usesLargeControls ? "large" : "regular"}
         modelOption={currentModelOption}
@@ -700,6 +730,30 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         iconOnly={!compactEditor.isExpanded}
         onPress={openSettings}
       />
+      {executionMode !== undefined && queuedEdit === null ? (
+        <ComposerInlineControl
+          size={usesLargeControls ? "large" : "regular"}
+          label={
+            executionMode === "multi-agent"
+              ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+              : executionMode === "auto"
+                ? gt("Auto", { $context: "automatic model selection" })
+                : gt("Manual", { $context: "manual model selection" })
+          }
+          accessibilityLabel={
+            supportsMultiAgent ? gt("Execution mode") : gt("Automatic model selection")
+          }
+          selected={executionMode !== "manual"}
+          showChevron={false}
+          disabled={isSubmissionLocked || !props.canOperateThread}
+          onPress={() =>
+            setExecutionOverride({
+              key: composerDraftKey,
+              mode: nextExecutionMode(executionMode, supportsMultiAgent),
+            })
+          }
+        />
+      ) : null}
     </View>
   );
 

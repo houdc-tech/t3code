@@ -387,6 +387,13 @@ export interface ChatComposerHandle {
 
 export interface ChatComposerProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
+  executionRouting?:
+    | {
+        readonly mode: import("@t3tools/contracts").ExecutionMode;
+        readonly supportsMultiAgent: boolean;
+        readonly onChange: (mode: import("@t3tools/contracts").ExecutionMode) => void;
+      }
+    | undefined;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
   attachmentUploadsCapabilityKnown: boolean;
@@ -2715,6 +2722,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     <RuntimeModeLimitsTargetContext value={runtimeModeLimitsFor}>
       <ComposerControlsBar
         environmentId={environmentId}
+        executionRouting={props.executionRouting}
         workspaceCwd={gitCwd}
         routeKind={typeof composerDraftTarget === "string" ? "draft" : routeKind}
         routeThreadRef={routeThreadRef}

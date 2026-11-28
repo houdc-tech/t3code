@@ -11,6 +11,7 @@ import {
 import {
   clearProjectSettingsOverrides,
   resolveProjectSettings,
+  type ScopedServerSettingsPatch,
 } from "@t3tools/shared/projectSettings";
 
 import { msg } from "gt-react-native";
@@ -70,10 +71,22 @@ export function resolveMobileSettingsTargets(
 export function planMobileScopedSettingsPatch(
   targets: readonly ScopedMobileSettingsTarget[],
   projectSelected: boolean,
-  patch: ServerSettingsPatch,
+  patch: ScopedServerSettingsPatch,
 ) {
+  const completeFor = (target: ScopedMobileSettingsTarget): ServerSettingsPatch => {
+    const { autoOrchestration, ...otherSettings } = patch;
+    return {
+      ...otherSettings,
+      ...(autoOrchestration === undefined
+        ? {}
+        : { autoOrchestration: { ...target.settings.autoOrchestration, ...autoOrchestration } }),
+    };
+  };
   if (!projectSelected) {
-    return targets.map((target) => ({ environmentId: target.environment.environmentId, patch }));
+    return targets.map((target) => ({
+      environmentId: target.environment.environmentId,
+      patch: completeFor(target),
+    }));
   }
   const keys = Object.keys(patch);
   if (
@@ -88,7 +101,7 @@ export function planMobileScopedSettingsPatch(
     const current =
       target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId] ?? {};
     const next: Record<string, unknown> = { ...current };
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(completeFor(target))) {
       if (
         value === null &&
         !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)

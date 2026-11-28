@@ -60,6 +60,16 @@ Mobile keeps local copies of draft attachments so you can preview them and queue
 
 ## Custom models and defaults
 
+Switch between **Manual**, **Auto**, and **Multi-Agent** beside the model picker. In **Settings → Threads → Auto Orchestration**, choose the default mode, cross-provider delegation, startup retry, and review policy for the selected environment or project. Use the project's reset control to inherit its environment's settings again.
+
+Auto chooses one model for a new, idle text turn and skips models with known exhausted quota. It keeps the selected model for sends with attachments or added context, slash commands, and sends into an active turn. If the provider session fails to open before it receives the prompt, Auto can try one other eligible provider. It never automatically repeats a prompt that may have reached a provider. Set `fallbackOnStartupFailure` to `false` to turn off the startup retry.
+
+Routing uses local rules unless you configure `autoOrchestration.routerModelSelection` with a model from a text generator in **Settings → Providers**. Only ambiguous prompts are sent to that configured generator for classification, not attachments or thread history.
+
+**Multi-Agent** takes a plain-text request of up to 24,000 characters on an idle thread in a single-repository Git project. It works from the current commit, leaving uncommitted changes in your checkout untouched. It plans the work, runs workers in separate checkouts, and reviews code changes in a separate session by default. Parallel editing tasks need disjoint paths. The plan and worker threads appear in the conversation. If verification and integration succeed, the result is available on a `t3-auto/…` branch. Nothing is pushed. Stop cancels the run and asks its workers to stop. Conflicts and failed verification leave the worker branches available for inspection.
+
+For advanced options, edit `autoOrchestration` in the server's `userdata/settings.json`, or put an override under the project's ID in `projectSettingsOverrides`. Configure `plannerModelSelection` to let a text generator propose task dependencies. Without one, Multi-Agent uses a small built-in plan. Use `taskPreferences` to set a primary `ModelSelection` and ordered `fallbacks` for a task type, or `globalFallbackChain` to set backups. `delegation` settings bound the number of tasks, concurrency, depth, and time. `maxReviewRounds` caps how many times workers can address and recheck review findings.
+
 - **Remembered defaults**: T3 Code remembers your last provider, model, and options for new threads. A project's configured model overrides this. Leaving reasoning level or service tier unset uses the provider's default.
 - **Custom models**: Add unlisted models in **Settings → Providers → Models** (web and desktop; not supported for Antigravity, which uses its account catalog).
 - **Rename a built-in model across all clients**: Add an entry in the server's `userdata/settings.json`:

@@ -13019,5 +13019,20 @@
       "v": "v"
     },
     " más en Elementos vinculados"
-  ]
+  ],
+  "a72582ecf60db0bb": "Automático",
+  "8e406c01daf581fc": "Manual",
+  "1c755b153d0cbb82": "Selección automática del modelo",
+  "707bd6a72af054b2": "Modo de ejecución",
+  "6551f0dc7b277607": "Multiagente",
+  "ef9ab25a0ce34cac": "Desactivado",
+  "a68fca460ecc1c00": "Cuando cambia el código",
+  "275115fdc430b0a5": "Orquestación automática",
+  "b4ddace33e032e40": "Elige cómo se asignan y revisan las nuevas solicitudes.",
+  "b556444d3facca8c": "Actualiza los entornos seleccionados para configurar la orquestación automática.",
+  "3bfb7d6ec4576722": "Activar la orquestación automática",
+  "36245af5dbf2ac17": "Modo de ejecución predeterminado",
+  "6808fab622a869ba": "Permitir delegar entre proveedores",
+  "ee3ad44af80695ab": "Reintentar antes de enviar la solicitud",
+  "7189586225b2f2c8": "Revisión independiente"
 }

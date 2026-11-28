@@ -107,6 +107,15 @@ describe("Claude model catalog", () => {
       },
     });
     const selection = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "synthetic" };
+    assert.equal(
+      catalog.models.find(({ model }) => model.slug === "claude-synthetic-next")?.model
+        .contextWindowTokens,
+      1_000_000,
+    );
+    assert.equal(
+      catalog.models.find(({ model }) => model.slug === "fixed")?.model.contextWindowTokens,
+      64_000,
+    );
     assert.equal(resolveClaudeCatalogContextWindowTokens(catalog, selection), 1_000_000);
     assert.equal(
       resolveClaudeCatalogContextWindowTokens(catalog, {

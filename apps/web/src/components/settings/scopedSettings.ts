@@ -21,6 +21,7 @@ import {
   resolveProjectSettings,
   resolveWorktreeCleanup,
   type ProjectSettingSource,
+  type ScopedServerSettingsPatch,
 } from "@t3tools/shared/projectSettings";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as Equal from "effect/Equal";
@@ -32,7 +33,7 @@ import { m } from "../../i18n/messages";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
 
-export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+export type ScopedSettingsPatch = ScopedServerSettingsPatch & ClientSettingsPatch;
 
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
@@ -280,9 +281,19 @@ function projectOverrideWrites(
 }
 
 /** Puts an idle compaction mode in the form each destination server reads. */
-function forDestination(previous: ServerSettings, patch: ServerSettingsPatch): ServerSettingsPatch {
-  if (patch.idleCompaction === undefined) return patch;
-  const { idleCompaction, compactIdleThreads: _legacy, ...rest } = patch;
+function forDestination(
+  previous: ServerSettings,
+  patch: ScopedServerSettingsPatch,
+): ServerSettingsPatch {
+  const { autoOrchestration, ...otherSettings } = patch;
+  const complete = {
+    ...otherSettings,
+    ...(autoOrchestration === undefined
+      ? {}
+      : { autoOrchestration: { ...previous.autoOrchestration, ...autoOrchestration } }),
+  };
+  if (complete.idleCompaction === undefined) return complete;
+  const { idleCompaction, compactIdleThreads: _legacy, ...rest } = complete;
   return { ...rest, ...idleCompactionPatch(previous, idleCompaction) };
 }
 
@@ -299,7 +310,7 @@ export function planScopedSettingsPatch(
   );
   const serverPatch = Object.fromEntries(
     Object.entries(patch).filter(([key]) => SERVER_KEYS.has(key)),
-  ) as ServerSettingsPatch;
+  ) as ScopedServerSettingsPatch;
   const serverKeys = Object.keys(serverPatch);
   const { connectedEnvironments } = selectScopedSettingsEnvironments(scope, environments, null);
   // Client settings are stored per device, so a project has nowhere to keep an override.

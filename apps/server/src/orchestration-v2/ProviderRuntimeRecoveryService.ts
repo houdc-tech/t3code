@@ -90,6 +90,7 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
 
 function nonterminalRuns(projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
   return projection.runs.filter((run) => {
+    if (run.status === "starting" && run.autoRouting?.mode === "multi-agent") return false;
     const status: string = run.status;
     return (
       status === "preparing" ||
@@ -204,6 +205,7 @@ export const make = Effect.gen(function* () {
     function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
       const runIdByAttempt = new Map(
         projection.runs.flatMap((run) =>
+          run.autoManagedTask !== true &&
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
           run.activeAttemptId !== null
             ? [[run.activeAttemptId, run.id] as const]
@@ -378,6 +380,7 @@ export const make = Effect.gen(function* () {
       };
       const unstartedRuns = runs.filter(
         (run) =>
+          run.autoManagedTask !== true &&
           run.status === "starting" &&
           neverStarted(run) &&
           !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&

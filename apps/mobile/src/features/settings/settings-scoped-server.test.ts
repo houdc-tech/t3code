@@ -67,6 +67,67 @@ function environment(environmentId: EnvironmentId, settings: ServerSettings): Se
 }
 
 describe("mobile project settings scope", () => {
+  it("keeps each target's orchestration policy when changing one field", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.autoOrchestration;
+    const first = { ...defaults, maxReviewRounds: 0 };
+    const second = { ...defaults, allowCrossProviderDelegation: false };
+    const scoped = { ...first, fallbackOnStartupFailure: false };
+    const environments = [
+      environment(firstId, {
+        ...DEFAULT_SERVER_SETTINGS,
+        autoOrchestration: first,
+        projectSettingsOverrides: {
+          [firstProject]: { autoOrchestration: scoped, defaultAutoPull: true },
+        },
+      }),
+      environment(secondId, { ...DEFAULT_SERVER_SETTINGS, autoOrchestration: second }),
+    ];
+    const patch = { autoOrchestration: { defaultExecutionMode: "auto" as const } };
+    expect(
+      planMobileScopedSettingsPatch(resolveMobileSettingsTargets(environments, null), false, patch),
+    ).toEqual([
+      {
+        environmentId: firstId,
+        patch: { autoOrchestration: { ...first, defaultExecutionMode: "auto" } },
+      },
+      {
+        environmentId: secondId,
+        patch: { autoOrchestration: { ...second, defaultExecutionMode: "auto" } },
+      },
+    ]);
+    const projects = [
+      { environmentId: firstId, id: firstProject },
+      { environmentId: secondId, id: secondProject },
+    ];
+    expect(
+      planMobileScopedSettingsPatch(
+        resolveMobileSettingsTargets(environments, projects),
+        true,
+        patch,
+      ),
+    ).toEqual([
+      {
+        environmentId: firstId,
+        patch: {
+          projectSettingsOverrides: {
+            [firstProject]: {
+              defaultAutoPull: true,
+              autoOrchestration: { ...scoped, defaultExecutionMode: "auto" },
+            },
+          },
+        },
+      },
+      {
+        environmentId: secondId,
+        patch: {
+          projectSettingsOverrides: {
+            [secondProject]: { autoOrchestration: { ...second, defaultExecutionMode: "auto" } },
+          },
+        },
+      },
+    ]);
+  });
+
   it("edits each checkout's own override without changing either environment default", () => {
     const firstSettings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,

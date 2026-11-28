@@ -23,8 +23,8 @@ export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: 
 
 export type Operation = keyof ProviderTextGeneration;
 
-export interface Request<S extends Schema.Top> {
-  readonly operation: Operation;
+export interface Request<S extends Schema.Top, Op extends string = Operation> {
+  readonly operation: Op;
   readonly cwd: string;
   readonly prompt: string;
   readonly outputSchema: S;
@@ -42,25 +42,25 @@ export interface Request<S extends Schema.Top> {
 
 const INVESTIGATION_TIMEOUT_MS = 15 * 60_000;
 
-export const investigationUnsupported = (operation: Operation, provider: string) =>
+export const investigationUnsupported = (operation: string, provider: string) =>
   new TextGenerationError({
     operation,
     detail: `${provider} cannot investigate a checkout read-only. Choose another review guide model, or source control writer model when none is set.`,
   });
 
-export type Runner = <S extends Schema.Top>(
-  request: Request<S>,
+export type Runner<Op extends string = Operation> = <S extends Schema.Top>(
+  request: Request<S, Op>,
 ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>;
 
 export const withoutInvestigation =
-  (provider: string, run: Runner): Runner =>
+  <Op extends string>(provider: string, run: Runner<Op>): Runner<Op> =>
   (request) =>
     request.investigate
       ? Effect.fail(investigationUnsupported(request.operation, provider))
       : run(request);
 
 export const decodeJsonReply = <S extends Schema.Top>(
-  request: Pick<Request<S>, "operation" | "outputSchema">,
+  request: Pick<Request<S, string>, "operation" | "outputSchema">,
   provider: string,
   text: string,
 ) => {

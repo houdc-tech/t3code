@@ -854,6 +854,47 @@ describe("null patches at project scope", () => {
 });
 
 describe("partial object patches at project scope", () => {
+  it("preserves the effective orchestration policy per environment and project", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.autoOrchestration;
+    const local = { ...defaults, maxReviewRounds: 0 };
+    const remote = { ...defaults, allowCrossProviderDelegation: false };
+    const override = { ...local, fallbackOnStartupFailure: false };
+    const targets = [
+      environment("Laptop", {
+        settings: {
+          autoOrchestration: local,
+          projectSettingsOverrides: {
+            [laptopProjectId]: { autoOrchestration: override, defaultAutoPull: true },
+          },
+        },
+      }),
+      environment("Server", { settings: { autoOrchestration: remote } }),
+    ];
+    const patch = { autoOrchestration: { defaultExecutionMode: "auto" as const } };
+    expect(
+      planScopedSettingsPatch(all, targets, patch).serverWrites.map(
+        (write) => write.patch.autoOrchestration,
+      ),
+    ).toEqual([
+      { ...local, defaultExecutionMode: "auto" },
+      { ...remote, defaultExecutionMode: "auto" },
+    ]);
+    const scoped = planScopedSettingsPatch(project, targets, patch).serverWrites;
+    expect(
+      scoped.find((write) => write.environmentId === laptop.environmentId)?.patch
+        .projectSettingsOverrides?.[laptopProjectId],
+    ).toEqual({
+      autoOrchestration: { ...override, defaultExecutionMode: "auto" },
+      defaultAutoPull: true,
+    });
+    expect(
+      scoped.find((write) => write.environmentId === server.environmentId)?.patch
+        .projectSettingsOverrides?.[projectId],
+    ).toEqual({
+      autoOrchestration: { ...remote, defaultExecutionMode: "auto" },
+    });
+  });
+
   it("completes a writing style field patch from the target's effective value", () => {
     const environmentId = EnvironmentId.make("laptop");
     const projectId = ProjectId.make("fleet");

@@ -135,6 +135,7 @@ function layerProjectionStore(
       apply: () => Effect.void,
       getDelegationUsage: () => Effect.die("unused getDelegationUsage"),
       getStartingAutoGraphRuns: Effect.die("unused getStartingAutoGraphRuns"),
+      getPendingAutoFallbackRuns: Effect.die("unused getPendingAutoFallbackRuns"),
       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
       getOpenRemoteDelegatedTasks: Effect.die("unused getOpenRemoteDelegatedTasks"),

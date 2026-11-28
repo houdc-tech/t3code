@@ -1,16 +1,41 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+  EventId,
+  MessageId,
+  NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ServerProvider,
+  ThreadId,
   UsageLimitSourceId,
+  type OrchestrationV2DomainEvent,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
-import { providerProfile, quotaState, runtimeCooldownUntil } from "./AgentCapabilityRegistry.ts";
+import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
+import * as AutoOrchestrationStore from "./AutoOrchestrationStore.ts";
+import {
+  AgentCapabilityRegistry,
+  HTTP_QUOTA_STALE_MS,
+  layer as agentCapabilityLayer,
+  providerProfile,
+  quotaState,
+  runtimeCooldownUntil,
+  STARTUP_FAILURE_COOLDOWN_MS,
+} from "./AgentCapabilityRegistry.ts";
 
 const nowMs = Date.parse("2026-11-27T00:00:00Z");
 const instanceId = ProviderInstanceId.make("quota-test");
@@ -126,6 +151,53 @@ describe("auto orchestration capabilities", () => {
     );
   });
 
+  it("ignores stale HTTP quota readings and handles malformed resetsAt cleanly", () => {
+    const staleCheckedAt = DateTime.formatIso(
+      DateTime.makeUnsafe(nowMs - HTTP_QUOTA_STALE_MS - 1_000),
+    );
+    const staleSource: UsageLimitSourceSnapshot = {
+      id: UsageLimitSourceId.make("stale-http"),
+      kind: "http",
+      label: "Stale HTTP",
+      checkedAt: staleCheckedAt,
+      accounts: [],
+      quotaAccounts: [
+        {
+          id: "bound",
+          label: "Bound",
+          providerInstanceId: instanceId,
+          windows: [{ ...window, usedPercent: 10 }],
+        },
+      ],
+    };
+    assert.deepEqual(quotaState(provider, { ...empty, sources: [staleSource] }), {
+      status: "unknown",
+      reason: "probe_failed",
+    });
+
+    const erroredSource: UsageLimitSourceSnapshot = {
+      id: UsageLimitSourceId.make("errored-http"),
+      kind: "http",
+      label: "Errored HTTP",
+      checkedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+      accounts: [],
+      error: "Could not read the HTTP quota source.",
+    };
+    assert.deepEqual(quotaState(provider, { ...empty, sources: [erroredSource] }), {
+      status: "unknown",
+      reason: "probe_failed",
+    });
+
+    const malformedReset = {
+      ...provider,
+      usageLimits: {
+        checkedAt: provider.checkedAt,
+        windows: [{ ...window, modelIds: ["model-a"], resetsAt: "not-a-date" }],
+      },
+    };
+    assert.equal(quotaState(malformedReset, empty, "model-a").status, "exhausted");
+  });
+
   it("keeps the auto preference separate from provider availability", () => {
     const profile = providerProfile({
       provider,
@@ -161,4 +233,77 @@ describe("auto orchestration capabilities", () => {
     );
     assert.isUndefined(runtimeCooldownUntil({ ...failure, code: "503" }, nowMs));
   });
+
+  it.effect("records durable cooldowns when a run fails during startup", () =>
+    Effect.gen(function* () {
+      const queue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+      const recorded = yield* Deferred.make<void>();
+      const baseStoreLayer = AutoOrchestrationStore.layerDatabase(":memory:");
+      const wrappedStoreLayer = Layer.effect(
+        AutoOrchestrationStore.AutoOrchestrationStore,
+        Effect.gen(function* () {
+          const inner = yield* AutoOrchestrationStore.AutoOrchestrationStore;
+          return {
+            ...inner,
+            recordCooldown: (cooldown, now) =>
+              inner
+                .recordCooldown(cooldown, now)
+                .pipe(Effect.tap(() => Deferred.succeed(recorded, undefined).pipe(Effect.ignore))),
+          };
+        }),
+      ).pipe(Layer.provide(baseStoreLayer));
+
+      const registryLayer = agentCapabilityLayer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            wrappedStoreLayer,
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.fromQueue(queue),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+            Layer.mock(UsageLimitSources.UsageLimitSources)({
+              current: Effect.succeed([]),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const registry = yield* AgentCapabilityRegistry;
+        const occurredAt = yield* DateTime.now;
+        const occurredMs = DateTime.toEpochMillis(occurredAt);
+        const threadId = ThreadId.make("thread:cooldown");
+        const runId = RunId.make("run:cooldown");
+        yield* Queue.offer(queue, {
+          id: EventId.make("event:startup-fail"),
+          type: "run.updated",
+          threadId,
+          occurredAt,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "model-cooldown" },
+            autoStartupFailure: true,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:cooldown"),
+            rootNodeId: NodeId.make("node:cooldown"),
+            activeAttemptId: null,
+            status: "failed",
+            requestedAt: occurredAt,
+            startedAt: null,
+            completedAt: occurredAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* Deferred.await(recorded);
+        const snapshot = yield* registry.quotaSnapshot;
+        const modelCooldown = snapshot.cooldowns.get(instanceId)?.get("model-cooldown");
+        assert.isDefined(modelCooldown);
+        assert.isAtLeast(modelCooldown!, occurredMs + STARTUP_FAILURE_COOLDOWN_MS);
+      }).pipe(Effect.provide(registryLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

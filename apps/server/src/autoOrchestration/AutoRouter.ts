@@ -145,9 +145,11 @@ interface SelectionInput {
   readonly cwd: string | null;
   readonly hasOutputSchema?: boolean;
   readonly startupFallbackFrom?: ProviderInstanceId;
+  readonly fallbackKind?: "startup" | "runtime";
   readonly workerTaskType?: AutoOrchestrationTaskType;
   readonly onlyProvider?: ProviderInstanceId;
   readonly avoidProvider?: ProviderInstanceId;
+  readonly avoidProviders?: ReadonlyArray<ProviderInstanceId>;
 }
 
 type Selection = {
@@ -249,10 +251,13 @@ function choose(
     );
     return index === -1 ? orderedPreferences.length : index;
   };
+  const avoidSet = new Set([
+    ...(input.avoidProvider === undefined ? [] : [input.avoidProvider]),
+    ...(input.avoidProviders ?? []),
+  ]);
   const chosen = candidates.sort(
     (a, b) =>
-      Number(a.provider.instanceId === input.avoidProvider) -
-        Number(b.provider.instanceId === input.avoidProvider) ||
+      Number(avoidSet.has(a.provider.instanceId)) - Number(avoidSet.has(b.provider.instanceId)) ||
       preferenceRank(a) - preferenceRank(b) ||
       Number(a.nearLimit) - Number(b.nearLimit) ||
       (!assessment.complex ? Number(b.current) - Number(a.current) : 0) ||
@@ -319,8 +324,11 @@ const make = Effect.gen(function* () {
     if (mode === "multi-agent" && input.text.length > AUTO_MULTI_AGENT_MAX_PROMPT_CHARS) {
       return yield* new AutoRoutingError({ reason: "multi_prompt_too_long" });
     }
-    if (input.startupFallbackFrom !== undefined && !policy.fallbackOnStartupFailure)
-      return undefined;
+    if (input.startupFallbackFrom !== undefined) {
+      const kind = input.fallbackKind ?? "startup";
+      if (kind === "runtime" ? !policy.fallbackOnRuntimeFailure : !policy.fallbackOnStartupFailure)
+        return undefined;
+    }
     const checksMultiEligibility =
       input.workerTaskType === undefined &&
       input.startupFallbackFrom === undefined &&

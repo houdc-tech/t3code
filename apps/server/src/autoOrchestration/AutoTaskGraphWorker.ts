@@ -41,14 +41,27 @@ import * as WorktreeIntegration from "./WorktreeIntegration.ts";
 
 const WorkerResult = Schema.Struct({
   passed: Schema.Boolean,
-  summary: Schema.String.check(Schema.isMaxLength(2_000)),
+  summary: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)),
+  checksRun: Schema.optionalKey(
+    Schema.Array(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))).check(
+      Schema.isMaxLength(20),
+    ),
+  ),
 });
 const decodeWorkerResult = Schema.decodeUnknownOption(WorkerResult);
 const workerResultSchema = {
   type: "object",
   additionalProperties: false,
   required: ["passed", "summary"],
-  properties: { passed: { type: "boolean" }, summary: { type: "string", maxLength: 2000 } },
+  properties: {
+    passed: { type: "boolean" },
+    summary: { type: "string", minLength: 1, maxLength: 2000 },
+    checksRun: {
+      type: "array",
+      maxItems: 20,
+      items: { type: "string", minLength: 1, maxLength: 200 },
+    },
+  },
 } as const;
 const taskTypes: Readonly<Record<AutoTaskSpec["kind"], AutoOrchestrationTaskType>> = {
   analysis: "qa",
@@ -611,16 +624,22 @@ const make = Effect.gen(function* () {
         for (const spec of batch) {
           const existing = graph.tasks.find((task) => task.id === spec.id)!;
           if (existing.status === "running") continue;
-          const lastWriter =
+          const writerProviders =
             spec.kind === "review"
-              ? graph.tasks.findLast(
-                  (task) =>
-                    task.status === "completed" &&
-                    plan.tasks.some(
-                      (entry) => entry.id === task.id && entry.kind === "implementation",
+              ? [
+                  ...new Set(
+                    graph.tasks.flatMap((task) =>
+                      task.status === "completed" &&
+                      task.selection !== undefined &&
+                      plan.tasks.some(
+                        (entry) => entry.id === task.id && entry.kind === "implementation",
+                      )
+                        ? [task.selection.instanceId]
+                        : [],
                     ),
-                )
-              : undefined;
+                  ),
+                ]
+              : [];
           const selected = yield* router.select({
             projectId: thread.projectId,
             preference: "auto",
@@ -632,9 +651,7 @@ const make = Effect.gen(function* () {
             ...(effective.allowCrossProviderDelegation
               ? {}
               : { onlyProvider: run.providerInstanceId }),
-            ...(lastWriter?.selection === undefined
-              ? {}
-              : { avoidProvider: lastWriter.selection.instanceId }),
+            ...(writerProviders.length === 0 ? {} : { avoidProviders: writerProviders }),
           });
           if (selected === undefined)
             return yield* new GraphStopped({
@@ -679,7 +696,7 @@ const make = Effect.gen(function* () {
                 ...(spec.ownedPaths.length === 0
                   ? []
                   : [`Assigned paths: ${spec.ownedPaths.join(", ")}`]),
-                "Submit the structured result with `t3_submit_output`. Set passed to false if the task is incomplete or required verification fails.",
+                "Submit the structured result with `t3_submit_output`. Include any verification commands run in `checksRun` when applicable. Set passed to false if the task is incomplete or required verification fails.",
                 `Original user request:\n${request.text}`,
                 ...spec.dependsOn.map(
                   (id) =>
@@ -769,15 +786,21 @@ const make = Effect.gen(function* () {
                   phase: "cancelled",
                   detail: `Task ${spec.id} exceeded its time budget.`,
                 });
-              const output =
+              const decodedOutput =
                 result.run?.status === "completed"
                   ? decodeWorkerResult(result.run.output?.value)
                   : Option.none();
+              const rawOutput = Option.getOrUndefined(decodedOutput);
+              const output =
+                rawOutput !== undefined && rawOutput.summary.trim().length > 0
+                  ? rawOutput
+                  : undefined;
               const child = yield* threads.getThreadShell(step.threadId);
               return {
                 spec,
                 runId: childRun.id,
-                output: Option.getOrUndefined(output),
+                selection: step.selection,
+                output,
                 worktree: child?.latestRunId === childRun.id ? child.worktreePath : null,
                 assignedBase: step.assignedBase,
               };
@@ -787,7 +810,35 @@ const make = Effect.gen(function* () {
 
         for (const result of results) {
           const { spec, output, worktree, assignedBase } = result;
-          if (output?.passed === false && worktree !== null && spec.kind === "review") {
+          const writerProviders =
+            spec.kind === "review"
+              ? new Set(
+                  graph.tasks.flatMap((task) =>
+                    task.status === "completed" &&
+                    task.selection !== undefined &&
+                    plan.tasks.some(
+                      (entry) => entry.id === task.id && entry.kind === "implementation",
+                    )
+                      ? [task.selection.instanceId]
+                      : [],
+                  ),
+                )
+              : undefined;
+          const sameProviderNote =
+            spec.kind === "review" &&
+            writerProviders !== undefined &&
+            writerProviders.has(result.selection.instanceId)
+              ? " (same provider as writer; no independent provider available)"
+              : "";
+          const formatSummary = (summary: string) =>
+            sameProviderNote.length === 0
+              ? summary.slice(0, 2_000)
+              : `${summary.slice(0, 2_000 - sameProviderNote.length)}${sameProviderNote}`;
+          if (
+            output?.passed === false &&
+            worktree !== null &&
+            (spec.kind === "review" || spec.kind === "test")
+          ) {
             const repair = planReviewRepair({
               plan,
               review: spec,
@@ -795,28 +846,37 @@ const make = Effect.gen(function* () {
               settings: effective,
             });
             if (repair !== undefined) {
-              yield* merger.integrate({
-                worktree,
-                assignedBase,
-                target: graph.integrationCommit!,
-                ownedPaths: [],
-                readOnly: true,
-              });
+              yield* merger
+                .integrate({
+                  worktree,
+                  assignedBase,
+                  target: graph.integrationCommit!,
+                  ownedPaths: [],
+                  readOnly: true,
+                })
+                .pipe(
+                  Effect.mapError(
+                    (failure) => new GraphStopped({ phase: "blocked", detail: failure.message }),
+                  ),
+                );
               const added = repair.tasks.filter(
                 (task) => !plan.tasks.some((old) => old.id === task.id),
               );
+              const updatedPlan = repair;
               yield* save((current) => ({
-                plan: repair,
+                plan: updatedPlan,
                 tasks: [
                   ...patchTask(current, spec.id, {
                     status: "completed",
                     runId: result.runId,
-                    result: `Review found blockers: ${output.summary}`.slice(0, 2_000),
+                    result: formatSummary(
+                      `${spec.kind === "test" ? "Tests" : "Review"} found blockers: ${output.summary}`,
+                    ),
                   }),
                   ...added.map((task) => ({ id: task.id, status: "pending" as const })),
                 ],
               }));
-              plan = repair;
+              plan = updatedPlan;
               continue;
             }
           }
@@ -825,7 +885,7 @@ const make = Effect.gen(function* () {
               tasks: patchTask(current, spec.id, {
                 status: "failed",
                 runId: result.runId,
-                ...(output === undefined ? {} : { result: output.summary }),
+                ...(output === undefined ? {} : { result: formatSummary(output.summary) }),
               }),
             }));
             return yield* new GraphStopped({
@@ -852,7 +912,7 @@ const make = Effect.gen(function* () {
             tasks: patchTask(current, spec.id, {
               status: "completed",
               runId: result.runId,
-              result: output.summary,
+              result: formatSummary(output.summary),
             }),
           }));
         }

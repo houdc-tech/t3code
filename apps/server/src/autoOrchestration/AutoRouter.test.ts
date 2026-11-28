@@ -517,3 +517,87 @@ it.effect(
       assert.isUndefined(selection?.decision.mode);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "avoids multiple writer providers when selecting independent reviewers and honors runtime fallback toggle",
+  () =>
+    Effect.gen(function* () {
+      const thirdId = ProviderInstanceId.make("third");
+      const router = yield* AutoRouter.AutoRouter;
+
+      const independent = yield* router.select({
+        ...input,
+        workerTaskType: "review",
+        avoidProviders: [baselineId, alternativeId],
+      });
+      assert.equal(independent?.modelSelection.instanceId, thirdId);
+
+      const sameProviderAllowed = yield* router.select({
+        ...input,
+        workerTaskType: "review",
+        avoidProviders: [baselineId, alternativeId, thirdId],
+      });
+      assert.isDefined(sameProviderAllowed?.modelSelection.instanceId);
+
+      const runtimeBlocked = yield* router.select({
+        ...input,
+        startupFallbackFrom: baselineId,
+        fallbackKind: "runtime",
+      });
+      assert.isUndefined(runtimeBlocked);
+
+      const startupStillAllowed = yield* router.select({
+        ...input,
+        startupFallbackFrom: baselineId,
+        fallbackKind: "startup",
+      });
+      assert.isDefined(startupStillAllowed);
+    }).pipe(
+      Effect.provide(
+        AutoRouter.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                providerInstances: {
+                  ...configured,
+                  [ProviderInstanceId.make("third")]: {
+                    driver: ProviderDriverKind.make("codex"),
+                    enabled: true,
+                  },
+                },
+                projectSettingsOverrides: {
+                  [project]: {
+                    autoOrchestration: {
+                      ...policy,
+                      defaultExecutionMode: "auto",
+                      fallbackOnRuntimeFailure: false,
+                      fallbackOnStartupFailure: true,
+                      providerPolicies: {
+                        [alternativeId]: { priority: 1, enabledForAuto: true },
+                        [ProviderInstanceId.make("third")]: { priority: 50, enabledForAuto: true },
+                      },
+                    },
+                  },
+                },
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  provider(baselineId),
+                  provider(alternativeId),
+                  provider(ProviderInstanceId.make("third")),
+                ]),
+              }),
+              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+                list: () =>
+                  Effect.succeed([baselineId, alternativeId, ProviderInstanceId.make("third")]),
+                get: () => Effect.succeed({ provisionsMcpOnSessionOpen: true } as never),
+              }),
+              Layer.succeed(AgentCapabilityRegistry.AgentCapabilityRegistry, {
+                quotaSnapshot: Effect.succeed({ nowMs: 100, sources: [], cooldowns: new Map() }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+);

@@ -858,6 +858,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<OrchestrationV2Run>,
     ProjectionStoreV2Error
   >;
+  readonly getPendingAutoFallbackRuns: Effect.Effect<
+    ReadonlyArray<OrchestrationV2Run>,
+    ProjectionStoreV2Error
+  >;
   /**
    * One snapshot: the `windowSize` runs that ended last, unfinished runs, the runs of `taskIds` and
    * their wakes. `runsFloor` is set when older runs were left out; every run that ran after it is
@@ -6773,6 +6777,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError(controlReadError(ThreadId.make("auto-orchestration"))),
       );
 
+    const getPendingAutoFallbackRuns = sql<PayloadRow>`
+      SELECT run.payload_json
+      FROM orchestration_v2_projection_runs AS run
+      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
+      WHERE run.status = 'failed'
+        AND thread.deleted_at IS NULL
+        AND thread.archived_at IS NULL
+        AND json_extract(thread.payload_json, '$.snoozedAt') IS NULL
+        AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'settled'
+        AND json_extract(run.payload_json, '$.autoRouting') IS NOT NULL
+        AND json_extract(run.payload_json, '$.autoRouting.mode') IS NULL
+        AND json_extract(run.payload_json, '$.autoRouting.previousRunId') IS NULL
+        AND json_extract(run.payload_json, '$.autoManagedTask') IS NOT 1
+        AND run.ordinal = (
+          SELECT MAX(r2.ordinal)
+          FROM orchestration_v2_projection_runs AS r2
+          WHERE r2.thread_id = run.thread_id
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM orchestration_v2_projection_runs AS r3
+          WHERE r3.thread_id = run.thread_id
+            AND r3.status IN ('preparing', 'starting', 'running', 'waiting', 'queued')
+        )
+    `.pipe(
+      Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json))),
+      Effect.mapError(controlReadError(ThreadId.make("auto-orchestration"))),
+    );
+
     const canStartQueuedRun: ProjectionStoreV2Shape["canStartQueuedRun"] = (threadId) =>
       sql
         .withTransaction(
@@ -10196,7 +10229,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRunMessage: readOnReader(getRunMessage),
       getDelegatedChildControls: readOnReader(getDelegatedChildControls),
       getRun: readOnReader(getRun),
-      getStartingAutoGraphRuns,
+      getStartingAutoGraphRuns: getStartingAutoGraphRuns.pipe(NodeSqliteClient.readOnly),
+      getPendingAutoFallbackRuns: getPendingAutoFallbackRuns.pipe(NodeSqliteClient.readOnly),
       canStartQueuedRun: readOnReader(canStartQueuedRun),
       getHeldQueuedRuns: readOnReader(getHeldQueuedRuns),
       getPendingNativeUserInputs: readOnReader(getPendingNativeUserInputs),

@@ -961,7 +961,10 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
   ),
-  AutoStartupFallback.layer.pipe(Layer.provide(layerAutoRouter)),
+  AutoStartupFallback.layer.pipe(
+    Layer.provide(layerAutoRouter),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
   AutoTaskGraphWorker.layer.pipe(
     Layer.provide(layerAutoRouter),
     Layer.provide(layerAutoOrchestrationStore),

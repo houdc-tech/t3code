@@ -30,6 +30,9 @@ interface QuotaSnapshot {
   readonly nowMs: number;
 }
 
+export const HTTP_QUOTA_STALE_MS = 15 * 60_000;
+export const STARTUP_FAILURE_COOLDOWN_MS = 30_000;
+
 export const supportsMcpForNewSession = (adapter: ProviderAdapterV2["Service"]) =>
   adapter.provisionsMcpOnSessionOpen === true
     ? Effect.succeed(true)
@@ -60,15 +63,33 @@ export function quotaState(
   }
 
   const applies = (window: NonNullable<ServerProvider["usageLimits"]>["windows"][number]) =>
-    (window.resetsAt === undefined || Date.parse(window.resetsAt) > now) &&
+    (window.resetsAt === undefined ||
+      !Number.isFinite(Date.parse(window.resetsAt)) ||
+      Date.parse(window.resetsAt) > now) &&
     (window.modelIds === undefined || (model !== undefined && window.modelIds.includes(model))) &&
     (window.providerIds === undefined ||
       (model !== undefined && window.providerIds.includes(model.split("/")[0] ?? "")));
   const native = provider.usageLimits;
   const nativeWindows =
     native?.unavailable === undefined ? (native?.windows ?? []).filter(applies) : [];
+  const httpCheckedMs = (source: UsageLimitSourceSnapshot) => Date.parse(source.checkedAt);
+  const isFreshHttpSource = (source: UsageLimitSourceSnapshot) =>
+    source.kind === "http" &&
+    source.error === undefined &&
+    Number.isFinite(httpCheckedMs(source)) &&
+    now - httpCheckedMs(source) <= HTTP_QUOTA_STALE_MS;
+  const hasStaleOrErroredHttpSource = snapshot.sources.some(
+    (source) =>
+      source.kind === "http" &&
+      !isFreshHttpSource(source) &&
+      (source.quotaAccounts === undefined
+        ? source.error !== undefined
+        : source.quotaAccounts.some(
+            (account) => account.providerInstanceId === provider.instanceId,
+          )),
+  );
   const externalWindows = snapshot.sources.flatMap((source) =>
-    source.kind !== "http" || source.error !== undefined
+    !isFreshHttpSource(source)
       ? []
       : (source.quotaAccounts ?? []).flatMap((account) =>
           account.providerInstanceId === provider.instanceId ? account.windows.filter(applies) : [],
@@ -99,7 +120,9 @@ export function quotaState(
           ? "probe_failed"
           : native?.unavailable?.reason === "unsupported"
             ? "unsupported"
-            : "not_reported",
+            : hasStaleOrErroredHttpSource
+              ? "probe_failed"
+              : "not_reported",
     };
   }
   return {
@@ -169,6 +192,22 @@ const make = Effect.gen(function* () {
     event: OrchestrationV2DomainEvent,
   ) {
     if (
+      event.type === "run.updated" &&
+      event.payload.status === "failed" &&
+      event.payload.autoStartupFailure === true
+    ) {
+      const untilMs = DateTime.toEpochMillis(event.occurredAt) + STARTUP_FAILURE_COOLDOWN_MS;
+      yield* store.recordCooldown(
+        {
+          instanceId: event.payload.providerInstanceId,
+          model: event.payload.modelSelection.model,
+          untilMs,
+        },
+        yield* Clock.currentTimeMillis,
+      );
+      return;
+    }
+    if (
       event.type !== "turn-item.updated" ||
       event.payload.type !== "error" ||
       event.payload.runId === null
@@ -189,9 +228,12 @@ const make = Effect.gen(function* () {
   const errors = orchestrator.streamDomainEvents.pipe(
     Stream.filter(
       (event) =>
-        event.type === "turn-item.updated" &&
-        event.payload.type === "error" &&
-        isRateLimit(event.payload.failure),
+        (event.type === "run.updated" &&
+          event.payload.status === "failed" &&
+          event.payload.autoStartupFailure === true) ||
+        (event.type === "turn-item.updated" &&
+          event.payload.type === "error" &&
+          isRateLimit(event.payload.failure)),
     ),
   );
   yield* forkParked(

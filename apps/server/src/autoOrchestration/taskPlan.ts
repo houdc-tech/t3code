@@ -96,10 +96,13 @@ export function planReviewRepair(input: {
   const { plan, review, settings } = input;
   const writers = plan.tasks.filter((task) => task.kind === "implementation");
   const round = writers.filter((task) => task.id.startsWith("t3-repair-")).length + 1;
+  const alreadyRepaired = plan.tasks.some(
+    (task) => task.id.startsWith("t3-repair-") && task.dependsOn.includes(review.id),
+  );
   if (
-    review.kind !== "review" ||
-    plan.tasks.some((task) => task.dependsOn.includes(review.id)) ||
-    settings.reviewPolicy === "off" ||
+    (review.kind !== "review" && review.kind !== "test") ||
+    alreadyRepaired ||
+    (review.kind === "review" && settings.reviewPolicy === "off") ||
     writers.length === 0 ||
     round > settings.maxReviewRounds ||
     plan.tasks.length + 2 > settings.delegation.maxTasksPerRun ||
@@ -111,25 +114,40 @@ export function planReviewRepair(input: {
     : [...new Set(writers.flatMap((writer) => writer.ownedPaths))];
   if (ownedPaths.length > 20) return undefined;
   const repairId = `t3-repair-${round}`;
+  const verifyId = `t3-verify-${round}`;
+  const rewiredTasks = plan.tasks.map((task) =>
+    task.dependsOn.includes(review.id)
+      ? {
+          ...task,
+          dependsOn: [...new Set(task.dependsOn.map((id) => (id === review.id ? verifyId : id)))],
+        }
+      : task,
+  );
   return validateTaskPlan(
     {
       tasks: [
-        ...plan.tasks,
+        ...rewiredTasks,
         {
           id: repairId,
-          title: "Address review findings",
+          title: review.kind === "test" ? "Address test failures" : "Address review findings",
           kind: "implementation",
           dependsOn: [review.id],
           ownedPaths,
-          task: `Make a focused correction for these review findings. Do not repeat the original workflow or take external actions. Re-run the directly affected tests. Findings:\n${input.findings}`,
+          task: `Make a focused correction for these ${review.kind === "test" ? "test failures" : "review findings"}. Do not repeat the original workflow or take external actions. Re-run the directly affected tests. Findings:\n${input.findings}`,
         },
         {
-          id: `t3-verify-${round}`,
-          title: "Verify the review corrections",
-          kind: "review",
+          id: verifyId,
+          title:
+            review.kind === "test"
+              ? "Re-run tests for the corrections"
+              : "Verify the review corrections",
+          kind: review.kind,
           dependsOn: [repairId],
           ownedPaths: [],
-          task: "Independently verify that the corrections address the earlier findings. Report tests run and any remaining blockers without editing files.",
+          task:
+            review.kind === "test"
+              ? "Re-run the relevant test suites and verification checks without editing files. Report exact checks run and any remaining failures."
+              : "Independently verify that the corrections address the earlier findings. Report tests run and any remaining blockers without editing files.",
         },
       ],
     },

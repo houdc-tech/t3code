@@ -233,9 +233,15 @@ import * as ServerSettings from "../serverSettings.ts";
 import { assertDelegationAllowed } from "../autoOrchestration/DelegationGuardrails.ts";
 import {
   AutoManagedTaskForCommand,
+  canAttemptAutoFallback,
   canFallbackFromStartup,
   RoutingDecisionForCommand,
 } from "../autoOrchestration/routingDecision.ts";
+import {
+  assessRunSideEffects,
+  isFallbackableRuntimeFailure,
+  latestRunErrorFailure,
+} from "../autoOrchestration/SideEffectGuard.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -7362,18 +7368,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (startupFallback !== undefined) {
       const previous = latestExecutedRun(projection.runs);
       const settings = yield* serverSettings.getSettings.pipe(mapDispatchError(command));
-      const policy =
-        settings.projectSettingsOverrides[projection.thread.projectId]?.autoOrchestration ??
-        settings.autoOrchestration;
+      const policy = resolveProjectSettings(settings, projection.thread.projectId).settings
+        .autoOrchestration;
       const selectedInstance = command.modelSelection?.instanceId;
+      const fallbackReason = routing?.decision.reason;
+      const startupAllowed =
+        fallbackReason === "startup_fallback" &&
+        policy.fallbackOnStartupFailure &&
+        previous !== null &&
+        canFallbackFromStartup(previous);
+      const runtimeAllowed =
+        fallbackReason === "runtime_fallback" &&
+        policy.fallbackOnRuntimeFailure &&
+        previous !== null &&
+        canAttemptAutoFallback(previous) &&
+        isFallbackableRuntimeFailure(latestRunErrorFailure(previous, projection.turnItems)) &&
+        assessRunSideEffects({
+          run: previous,
+          turnItems: projection.turnItems,
+          subagents: projection.subagents,
+          runtimeRequests: projection.runtimeRequests,
+        }).tier === "none";
       if (
         !policy.enabled ||
-        !policy.fallbackOnStartupFailure ||
+        !(startupAllowed || runtimeAllowed) ||
         selectedInstance === undefined ||
         selectedInstance === previous?.providerInstanceId ||
         policy.providerPolicies[selectedInstance]?.enabledForAuto === false ||
         previous?.id !== startupFallback ||
-        !canFallbackFromStartup(previous) ||
         !modelSelectionsEqual(projection.thread.modelSelection, previous.modelSelection) ||
         projection.thread.runtimeMode !== routing?.expectedRuntimeMode ||
         projection.thread.archivedAt !== null ||
@@ -7386,7 +7408,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: "The thread changed before the Auto startup fallback could begin.",
+          cause: "The thread changed before the Auto fallback could begin.",
         });
       }
     }
@@ -16916,6 +16938,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           quota_fallback: "The previous model's quota was exhausted or cooling down.",
           startup_fallback:
             "The first provider session could not open. The prompt had not been sent.",
+          runtime_fallback:
+            "The first provider failed before making side effects. Retried on a fallback model.",
         } as const;
         const projected = yield* projectionStore
           .getNextTurnItemOrdinal(run.threadId)

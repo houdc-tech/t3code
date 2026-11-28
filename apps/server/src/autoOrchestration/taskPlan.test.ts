@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
 
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as TextGenerators from "../textGeneration/TextGenerators.ts";
-import { nextTaskBatch, planAutoTasks, validateTaskPlan } from "./taskPlan.ts";
+import { nextTaskBatch, planAutoTasks, planReviewRepair, validateTaskPlan } from "./taskPlan.ts";
 
 function task(
   id: string,
@@ -199,3 +199,65 @@ it.effect(
       ),
     ),
 );
+
+it("repairs failed test verification nodes and rewires downstream independent reviews", () => {
+  const settings = DEFAULT_AUTO_ORCHESTRATION_SETTINGS;
+  const plan = validateTaskPlan(
+    {
+      tasks: [
+        {
+          id: "implement",
+          title: "Implement feature",
+          task: "Write code",
+          kind: "implementation",
+          dependsOn: [],
+          ownedPaths: ["apps/server"],
+        },
+        {
+          id: "verify",
+          title: "Run tests",
+          task: "Run vitest",
+          kind: "test",
+          dependsOn: ["implement"],
+          ownedPaths: [],
+        },
+        {
+          id: "independent-review",
+          title: "Independent review",
+          task: "Review changes",
+          kind: "review",
+          dependsOn: ["implement", "verify"],
+          ownedPaths: [],
+        },
+      ],
+    },
+    settings.delegation.maxTasksPerRun,
+  )!;
+
+  const verifySpec = plan.tasks.find((entry) => entry.id === "verify")!;
+  const repaired = planReviewRepair({
+    plan,
+    review: verifySpec,
+    findings: "AutoRouter test failed on edge case",
+    settings: { ...settings, reviewPolicy: "off" },
+  });
+  assert.isDefined(repaired);
+  assert.deepEqual(
+    repaired?.tasks.map((entry) => [entry.id, entry.kind, entry.dependsOn]),
+    [
+      ["implement", "implementation", []],
+      ["verify", "test", ["implement"]],
+      ["t3-repair-1", "implementation", ["verify"]],
+      ["t3-verify-1", "test", ["t3-repair-1"]],
+      ["independent-review", "review", ["implement", "t3-verify-1"]],
+    ],
+  );
+  assert.isUndefined(
+    planReviewRepair({
+      plan: repaired!,
+      review: verifySpec,
+      findings: "Duplicate repair",
+      settings,
+    }),
+  );
+});

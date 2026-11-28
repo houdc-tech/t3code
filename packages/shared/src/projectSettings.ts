@@ -30,6 +30,7 @@ export type ScopedOrchestrationSettingsPatch = Partial<
     | "defaultExecutionMode"
     | "allowCrossProviderDelegation"
     | "fallbackOnStartupFailure"
+    | "fallbackOnRuntimeFailure"
     | "reviewPolicy"
   >
 >;

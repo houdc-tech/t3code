@@ -96,6 +96,7 @@ export const AutoRoutingDecision = Schema.Struct({
     "provider_priority",
     "quota_fallback",
     "startup_fallback",
+    "runtime_fallback",
   ]),
   previousRunId: Schema.optionalKey(RunId),
 });
@@ -151,6 +152,7 @@ export const AutoOrchestrationSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(2)),
   ),
   fallbackOnStartupFailure: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  fallbackOnRuntimeFailure: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   allowCrossProviderDelegation: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),

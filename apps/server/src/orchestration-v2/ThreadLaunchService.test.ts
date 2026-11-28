@@ -33,6 +33,7 @@ import {
   EventId,
   GitCommandError,
   MessageId,
+  NodeId,
   RunId,
   ProjectId,
   ProviderDriverKind,
@@ -41,6 +42,7 @@ import {
   ScheduledTaskId,
   type ServerProvider,
   ThreadId,
+  TurnItemId,
   TextGenerationError,
   ServerSettingsError,
   VcsProcessExitError,
@@ -5246,3 +5248,377 @@ it.effect("reconciles settled root auto graphs and stops lingering children on s
     }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "preserves outputSchema on Auto fallback, allows safe runtime fallback, blocks mutated runtime fallback, and recovers on startup",
+  () => {
+    const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+    const layerFiles = ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-auto-runtime-fallback-",
+    }).pipe(Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+    const router = AutoRouter.AutoRouter.of({
+      select: (selection) =>
+        Effect.succeed({
+          modelSelection:
+            selection.startupFallbackFrom === undefined ? modelSelection : claudeModelSelection,
+          decision: { taskType: "qa", reason: "current_model" },
+        }),
+    });
+    const baseDeps = Layer.mergeAll(ProjectionStore.layer, NodeCrypto.layer, layerFiles).pipe(
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
+      Layer.provideMerge(Layer.succeed(AutoRouter.AutoRouter, router)),
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const events = yield* EventSink.EventSinkV2;
+      const testScope = yield* Scope.Scope;
+
+      const outputSchema = {
+        type: "object",
+        properties: { ok: { type: "boolean" } },
+      } as const;
+
+      const createAutoThread = Effect.fnUntraced(function* (
+        id: string,
+        schema?: Readonly<Record<string, Schema.Json>>,
+      ) {
+        const threadId = ThreadId.make(id);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${id}`),
+          threadId,
+          projectId,
+          title: id,
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const cmd = CommandId.make(`msg:${id}`);
+        yield* orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: cmd,
+            threadId,
+            messageId: MessageId.make(`message:${id}`),
+            text: "Run safely",
+            attachments: [],
+            ...(schema === undefined ? {} : { outputSchema: schema }),
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(RoutingDecisionForCommand, {
+              commandIds: [cmd],
+              decision: { taskType: "qa", reason: "current_model" },
+            }),
+          );
+        const proj = yield* threads.getThreadProjection(threadId);
+        return { threadId, run: proj.runs[0]! };
+      });
+
+      // 1. Durable recovery on startup for an already-failed Auto startup run with outputSchema,
+      // while skipping failed runs older than AUTO_FALLBACK_RECOVERY_MAX_AGE_MS.
+      const staleRecoveryTarget = yield* createAutoThread("thread:fallback-stale-recovery");
+      const startupRecoveryTarget = yield* createAutoThread(
+        "thread:fallback-durable-recovery",
+        outputSchema,
+      );
+      const t0 = yield* DateTime.now;
+      const staleAt = DateTime.makeUnsafe(
+        DateTime.toEpochMillis(t0) - AutoStartupFallback.AUTO_FALLBACK_RECOVERY_MAX_AGE_MS - 1_000,
+      );
+      yield* events.write({
+        commandId: CommandId.make("fixture:stale-startup-fail"),
+        events: [
+          {
+            id: EventId.make("fixture:stale-startup-fail"),
+            threadId: staleRecoveryTarget.threadId,
+            runId: staleRecoveryTarget.run.id,
+            occurredAt: staleAt,
+            type: "run.updated",
+            payload: {
+              ...staleRecoveryTarget.run,
+              status: "failed",
+              startedAt: null,
+              completedAt: staleAt,
+              autoStartupFailure: true,
+            },
+          },
+        ],
+      });
+      yield* events.write({
+        commandId: CommandId.make("fixture:durable-startup-fail"),
+        events: [
+          {
+            id: EventId.make("fixture:durable-startup-fail"),
+            threadId: startupRecoveryTarget.threadId,
+            runId: startupRecoveryTarget.run.id,
+            occurredAt: t0,
+            type: "run.updated",
+            payload: {
+              ...startupRecoveryTarget.run,
+              status: "failed",
+              startedAt: null,
+              completedAt: t0,
+              autoStartupFailure: true,
+            },
+          },
+        ],
+      });
+
+      const fromRecovered = threads
+        .streamStoredEventsFrom({ threadId: startupRecoveryTarget.threadId })
+        .pipe(Stream.map((record) => record.event));
+      const fallbackScope = yield* Scope.fork(testScope);
+      yield* Layer.buildWithScope(Layer.fresh(AutoStartupFallback.layer), fallbackScope);
+
+      const recoveredEvent = Option.getOrThrow(
+        yield* fromRecovered.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.created" &&
+              event.payload.autoRouting?.previousRunId === startupRecoveryTarget.run.id,
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (recoveredEvent.type !== "run.created") return yield* Effect.die("Expected run.created");
+      assert.equal(recoveredEvent.payload.autoRouting?.reason, "startup_fallback");
+      assert.deepEqual(recoveredEvent.payload.outputSchema, outputSchema);
+
+      // Restarting AutoStartupFallback does not duplicate the recovered fallback run.
+      yield* Scope.close(fallbackScope, Exit.void);
+      const secondScope = yield* Scope.fork(testScope);
+      yield* Layer.buildWithScope(Layer.fresh(AutoStartupFallback.layer), secondScope);
+
+      // 2. Side-effecting runtime failure is blocked while safe runtime failure succeeds with runtime_fallback.
+      const mutated = yield* createAutoThread("thread:runtime-fallback-mutated");
+      const safe = yield* createAutoThread("thread:runtime-fallback-safe", outputSchema);
+      const now = yield* DateTime.now;
+      const failWithError = Effect.fnUntraced(function* (
+        target: typeof mutated,
+        suffix: string,
+        includeCommand: boolean,
+      ) {
+        const runningRun = { ...target.run, status: "running" as const, startedAt: now };
+        yield* events.write({
+          commandId: CommandId.make(`fixture:runtime-${suffix}`),
+          events: [
+            ...(includeCommand
+              ? [
+                  {
+                    id: EventId.make(`fixture:cmd-${suffix}`),
+                    threadId: target.threadId,
+                    runId: target.run.id,
+                    occurredAt: now,
+                    type: "turn-item.updated" as const,
+                    payload: {
+                      id: TurnItemId.make(`item:cmd-${suffix}`),
+                      threadId: target.threadId,
+                      runId: target.run.id,
+                      nodeId: target.run.rootNodeId ?? NodeId.make(`node:${suffix}`),
+                      providerThreadId: null,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 2,
+                      status: "completed" as const,
+                      title: null,
+                      startedAt: now,
+                      completedAt: now,
+                      updatedAt: now,
+                      type: "command_execution" as const,
+                      input: "touch dirty.txt",
+                    },
+                  },
+                ]
+              : []),
+            {
+              id: EventId.make(`fixture:err-${suffix}`),
+              threadId: target.threadId,
+              runId: target.run.id,
+              occurredAt: now,
+              type: "turn-item.updated" as const,
+              payload: {
+                id: TurnItemId.make(`item:err-${suffix}`),
+                threadId: target.threadId,
+                runId: target.run.id,
+                nodeId: target.run.rootNodeId ?? NodeId.make(`node:${suffix}`),
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 3,
+                status: "failed" as const,
+                title: "Rate limit",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                type: "error" as const,
+                failure: {
+                  class: "usage_limit" as const,
+                  code: "429",
+                  message: "Quota exhausted",
+                  retryable: true,
+                },
+              },
+            },
+            {
+              id: EventId.make(`fixture:fail-${suffix}`),
+              threadId: target.threadId,
+              runId: target.run.id,
+              occurredAt: now,
+              type: "run.updated" as const,
+              payload: {
+                ...runningRun,
+                status: "failed" as const,
+                completedAt: now,
+              },
+            },
+          ],
+        });
+      });
+
+      const fromSafe = threads
+        .streamStoredEventsFrom({ threadId: safe.threadId })
+        .pipe(Stream.map((record) => record.event));
+
+      // Emit mutated first, then safe as an ordered FIFO sentinel in streamDomainEvents.
+      yield* failWithError(mutated, "mutated", true);
+      yield* failWithError(safe, "safe", false);
+
+      const safeFallback = Option.getOrThrow(
+        yield* fromSafe.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.created" &&
+              event.payload.autoRouting?.previousRunId === safe.run.id,
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (safeFallback.type !== "run.created") return yield* Effect.die("Expected run.created");
+      assert.equal(safeFallback.payload.autoRouting?.reason, "runtime_fallback");
+      assert.deepEqual(safeFallback.payload.modelSelection, claudeModelSelection);
+      assert.deepEqual(safeFallback.payload.outputSchema, outputSchema);
+
+      // Since streamDomainEvents processed `mutated` before `safe`, `mutated` must have no fallback run.
+      const mutatedProj = yield* threads.getThreadProjection(mutated.threadId);
+      assert.lengthOf(mutatedProj.runs, 1);
+      const recoveredProj = yield* threads.getThreadProjection(startupRecoveryTarget.threadId);
+      assert.lengthOf(recoveredProj.runs, 2);
+      const staleProj = yield* threads.getThreadProjection(staleRecoveryTarget.threadId);
+      assert.lengthOf(staleProj.runs, 1);
+    }).pipe(Effect.provide(baseDeps));
+  },
+);
+
+it.effect("rejects whitespace-only DAG worker summaries instead of publishing", () => {
+  const harness = makeHarness({
+    hasCommit: ({ refName }) => Effect.succeed(refName === "a".repeat(40)),
+  });
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-auto-blank-summary-" });
+    const published = yield* Ref.make(false);
+    const dependencies = Layer.mergeAll(
+      ProjectionStore.layer,
+      NodeCrypto.layer,
+      AutoOrchestrationStore.layerDatabase(path.join(directory, "graph.sqlite")),
+      Layer.mock(GitVcsDriver.GitVcsDriver)({
+        resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
+      }),
+      Layer.mock(TextGenerators.TextGenerators)({}),
+      Layer.succeed(WorktreeIntegration.WorktreeIntegration, {
+        integrate: (input) => Effect.succeed(input.target),
+        pinIntegrationRef: () => Effect.void,
+        clearIntegrationRef: () => Effect.void,
+        publish: () => Ref.set(published, true),
+      }),
+      IdAllocator.layer,
+      ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-blank-cfg-" }).pipe(
+        Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
+    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    const router = AutoRouter.AutoRouter.of({
+      select: (input) =>
+        Effect.succeed({
+          modelSelection,
+          decision: {
+            taskType: input.workerTaskType ?? "code_edit",
+            reason: "current_model",
+            ...(input.preference === "multi-agent" ? { mode: "multi-agent" as const } : {}),
+          },
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const events = yield* EventSink.EventSinkV2;
+      const testScope = yield* Scope.Scope;
+      yield* Layer.buildWithScope(
+        Layer.fresh(AutoTaskGraphWorker.layer),
+        yield* Scope.fork(testScope),
+      );
+
+      const root = yield* ThreadMessageIntake.launchThread({
+        ...launchInput({
+          command: "command:launch:blank-summary",
+          thread: "thread:launch:blank-summary",
+          message: "Implement feature",
+        }),
+        executionMode: "multi-agent",
+      });
+      const workerEvent = Option.getOrThrow(
+        yield* threads.streamStoredEvents.pipe(
+          Stream.map((record) => record.event),
+          Stream.filter(
+            (event) =>
+              (event.type === "run.updated" || event.type === "run.created") &&
+              event.payload.status === "starting" &&
+              event.payload.autoManagedTask === true,
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (workerEvent.type !== "run.created" && workerEvent.type !== "run.updated") {
+        return yield* Effect.die("Expected worker run");
+      }
+      const now = yield* DateTime.now;
+      yield* events.write({
+        commandId: CommandId.make("fixture:blank-summary-complete"),
+        events: [
+          {
+            ...workerEvent,
+            id: EventId.make("fixture:blank-summary-complete"),
+            type: "run.updated",
+            payload: {
+              ...workerEvent.payload,
+              status: "completed",
+              completedAt: now,
+              output: {
+                value: { passed: true, summary: "   " },
+                submittedAt: DateTime.formatIso(now),
+              },
+            },
+          },
+        ],
+      });
+
+      const failed = yield* threads.waitForThread({
+        threadId: root.threadId,
+        projectId,
+        timeoutMs: 5_000,
+      });
+      assert.equal(failed.run?.status, "failed");
+      assert.isFalse(yield* Ref.get(published));
+    }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
+  }).pipe(Effect.provide(NodeServices.layer));
+});

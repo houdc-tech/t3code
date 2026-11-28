@@ -34,3 +34,13 @@ export function canFallbackFromStartup(run: OrchestrationV2Run) {
     run.autoRouting.previousRunId === undefined
   );
 }
+
+export function canAttemptAutoFallback(run: OrchestrationV2Run): boolean {
+  return (
+    run.status === "failed" &&
+    run.autoRouting !== undefined &&
+    run.autoRouting.mode !== "multi-agent" &&
+    run.autoRouting.previousRunId === undefined &&
+    run.autoManagedTask !== true
+  );
+}

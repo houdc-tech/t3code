@@ -26,7 +26,7 @@ vi.mock(
   },
 );
 
-it("saves the selected execution default through Threads settings", async () => {
+it("saves sparse orchestration patches through /settings/orchestration", async () => {
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);
@@ -44,7 +44,7 @@ it("saves the selected execution default through Threads settings", async () => 
       return Effect.succeed(applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, patch));
     },
   );
-  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/threads"] }));
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/orchestration"] }));
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
   const select = page.getByRole("combobox", { name: "Default execution mode" });
@@ -54,7 +54,50 @@ it("saves the selected execution default through Threads settings", async () => 
   await expect
     .poll(() => changes[0]?.autoOrchestration)
     .toEqual({
-      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
       defaultExecutionMode: "multi-agent",
     });
+
+  await page.getByRole("switch", { name: "Retry safe runtime failures" }).click();
+  await expect
+    .poll(() => changes[1]?.autoOrchestration)
+    .toEqual({
+      fallbackOnRuntimeFailure: false,
+    });
+});
+
+it("redirects /settings/threads#auto-orchestration to /settings/orchestration", async () => {
+  using _environment = installFakeEnvironment([], { autoRouting: true, multiAgentRouting: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: ["/settings/threads#auto-orchestration"] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect
+    .element(page.getByRole("combobox", { name: "Default execution mode" }))
+    .toBeVisible();
+});
+
+it("disables orchestration select trigger when locked by managed policy", async () => {
+  using _environment = installFakeEnvironment([], {
+    autoRouting: true,
+    multiAgentRouting: true,
+    managedPolicy: {
+      organization: "Example Corp",
+      lockedSettings: ["autoOrchestration.defaultExecutionMode"],
+    },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(createMemoryHistory({ initialEntries: ["/settings/orchestration"] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect
+    .element(page.getByRole("combobox", { name: "Default execution mode" }))
+    .toBeDisabled();
 });

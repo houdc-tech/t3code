@@ -90,6 +90,12 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("lets thread readers subscribe to bounded auto-orchestration DAG updates", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph)).toBe(
+      AuthOrchestrationReadScope,
+    );
+  });
+
   it("lets file readers see a task folder and takes source control to add a repository to it", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.workspaceTaskFolder)).toBe(AuthFilesystemReadScope);
     expect(requiredScopeForRpcMethod(WS_METHODS.workspaceAddTaskFolderRepository)).toBe(

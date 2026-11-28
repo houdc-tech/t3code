@@ -44,6 +44,7 @@ import {
 import { ModelSelection } from "./modelSelection.ts";
 import {
   AutoOrchestrationSettings,
+  AutoOrchestrationSettingsPatch,
   DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
 } from "./autoOrchestration.ts";
 import { ProjectScript, type ProjectMutation } from "./project.ts";
@@ -1259,7 +1260,7 @@ export type ProjectProviderInstanceOverride = typeof ProjectProviderInstanceOver
 /** Absent keys inherit; null is a value for nullable settings.
  * providerInstances overrides fields per instance; other keys replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
-  autoOrchestration: Schema.optionalKey(AutoOrchestrationSettings),
+  autoOrchestration: Schema.optionalKey(AutoOrchestrationSettingsPatch),
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
@@ -1877,7 +1878,7 @@ const ModelSelectionPatch = Schema.Struct({
 });
 
 export const ServerSettingsPatch = Schema.Struct({
-  autoOrchestration: Schema.optionalKey(AutoOrchestrationSettings),
+  autoOrchestration: Schema.optionalKey(AutoOrchestrationSettingsPatch),
   setModelFavorites: Schema.optionalKey(
     Schema.Array(Schema.Struct({ ...ModelFavorite.fields, favorite: Schema.Boolean })),
   ),

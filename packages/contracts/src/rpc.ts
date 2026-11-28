@@ -281,6 +281,7 @@ import {
 import {
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationGetWorkflowScriptError,
+  OrchestrationV2AutoGraphError,
   OrchestrationV2GetNativeChildWorkError,
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
@@ -2336,6 +2337,16 @@ const WsOrchestrationV2SubscribePromptSuggestionRpc = Rpc.make(
   },
 );
 
+const WsOrchestrationV2SubscribeAutoGraphRpc = Rpc.make(
+  ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph,
+  {
+    payload: OrchestrationV2RpcSchemas.subscribeAutoGraph.input,
+    success: OrchestrationV2RpcSchemas.subscribeAutoGraph.output,
+    error: Schema.Union([OrchestrationV2AutoGraphError, EnvironmentAuthorizationError]),
+    stream: true,
+  },
+);
+
 const WsSubscribeTerminalMetadataRpc = Rpc.make(WS_METHODS.subscribeTerminalMetadata, {
   payload: Schema.Struct({}),
   success: TerminalMetadataStreamEvent,
@@ -2792,4 +2803,5 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2SubscribeThreadRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
+  WsOrchestrationV2SubscribeAutoGraphRpc,
 ).middleware(RpcScopeAuthorization);

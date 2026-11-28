@@ -195,6 +195,16 @@ export interface ThreadComposerProps {
   ) => Promise<MessageId | null>;
   readonly onShowUsageLimits: (report: UsageLimitsReport | null) => void;
   readonly canSwitchProvider: boolean;
+  readonly executionModeOverride?:
+    | {
+        readonly key: string;
+        readonly mode: ExecutionMode;
+      }
+    | null
+    | undefined;
+  readonly onExecutionModeOverrideChange?:
+    | ((override: { readonly key: string; readonly mode: ExecutionMode } | null) => void)
+    | undefined;
   readonly onHeightChange?: (height: number) => void;
   readonly onEditorFocusChange?: (focused: boolean) => void;
 }
@@ -372,10 +382,15 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     });
   };
   const { onSendMessage, onChangeDraftMessage, onShowUsageLimits } = props;
-  const [executionOverride, setExecutionOverride] = useState<{
+  const [internalExecutionOverride, setInternalExecutionOverride] = useState<{
     key: string;
     mode: ExecutionMode;
   } | null>(null);
+  const executionOverride =
+    props.executionModeOverride !== undefined
+      ? props.executionModeOverride
+      : internalExecutionOverride;
+  const setExecutionOverride = props.onExecutionModeOverrideChange ?? setInternalExecutionOverride;
   const autoSettings =
     props.serverConfig?.environment.capabilities.autoRouting === true
       ? autoRoutingSettingsForProject(props.serverConfig.settings, props.selectedThread.projectId)

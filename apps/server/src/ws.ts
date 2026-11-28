@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as AutoOrchestrationStore from "./autoOrchestration/AutoOrchestrationStore.ts";
 import * as AutoRouter from "./autoOrchestration/AutoRouter.ts";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -73,6 +74,8 @@ import {
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2ThreadLaunchError,
+  OrchestrationV2AutoGraphError,
+  toAutoGraphSummary,
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
@@ -1563,6 +1566,9 @@ export const layerWsRpc = (
       const agentSessionScanner = yield* AgentSessionScanner.AgentSessionScanner;
       const agentSessionImporter = yield* AgentSessionImporter.AgentSessionImporter;
       const checkpointDiffQuery = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+      const autoOrchestrationStore = yield* Effect.serviceOption(
+        AutoOrchestrationStore.AutoOrchestrationStore,
+      );
       const nativeChildWork = yield* NativeChildWorkQuery.NativeChildWorkQuery;
       const keybindings = yield* Keybindings.Keybindings;
       const featureFlags = yield* FeatureFlags.FeatureFlags;
@@ -2423,6 +2429,35 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: (input) =>
           providerSessionManager.subscribePromptSuggestion(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph]: (input) =>
+          Stream.unwrap(
+            Effect.annotateCurrentSpan({
+              "orchestration_v2.thread_id": input.threadId,
+              "orchestration_v2.run_id": input.runId,
+            }).pipe(
+              Effect.as(
+                Option.isNone(autoOrchestrationStore)
+                  ? Stream.make(null)
+                  : autoOrchestrationStore.value.subscribeGraph(input.runId).pipe(
+                      Stream.map((snapshot) =>
+                        snapshot !== undefined && snapshot.threadId === input.threadId
+                          ? toAutoGraphSummary(snapshot)
+                          : null,
+                      ),
+                      Stream.changes,
+                      Stream.mapError(
+                        (cause) =>
+                          new OrchestrationV2AutoGraphError({
+                            threadId: input.threadId,
+                            runId: input.runId,
+                            message: "Failed to read auto orchestration graph",
+                            cause,
+                          }),
+                      ),
+                    ),
+              ),
+            ),
+          ),
         [WS_METHODS.workflowsSubscribe]: (input) =>
           input.changes === true ? workflows.watch : Workflows.wholeLists(workflows.watch),
         [WS_METHODS.workflowsCounts]: (_input) => workflows.counts,

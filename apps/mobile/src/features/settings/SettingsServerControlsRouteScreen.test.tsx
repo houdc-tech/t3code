@@ -62,6 +62,12 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
+vi.mock("../../state/presentation", () => ({
+  environmentPresentations: { providersByEnvironmentAtom: new Map() },
+}));
+vi.mock("../../components/ui/NumberField", () => ({ NumberField: () => null }));
+vi.mock("../../components/ui/ListRow", () => ({ ListRow: () => null }));
+vi.mock("../../components/ui/ListActionRow", () => ({ ListActionRow: () => null }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateSettings,
 }));
@@ -143,6 +149,7 @@ vi.mock("./settings-environment-filter", () => ({
 }));
 
 import {
+  SettingsOrchestrationRouteScreen,
   SettingsThreadsRouteScreen,
   SettingsWorktreesRouteScreen,
 } from "./SettingsServerControlsRouteScreen";
@@ -235,5 +242,30 @@ describe("SettingsServerControlsRouteScreen", () => {
       (button) => button.textContent === "Auto-settle merged threads",
     )!;
     expect(autoSettle.disabled).toBe(true);
+  });
+
+  it("renders orchestration settings on SettingsOrchestrationRouteScreen with sparse patches", async () => {
+    const local = environment("local", "Local");
+    (local.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (local.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    mocks.targets = [local];
+
+    act(() => root.render(<SettingsThreadsRouteScreen />));
+    const threadSwitches = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="switch"]'),
+    ].map((button) => button.textContent);
+    expect(threadSwitches).not.toContain("Enable Auto Orchestration");
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const runtimeRetry = [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')].find(
+      (button) => button.textContent === "Retry safe runtime failures",
+    );
+    expect(runtimeRetry).toBeDefined();
+    await act(async () => runtimeRetry!.click());
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: { patch: { autoOrchestration: { fallbackOnRuntimeFailure: false } } },
+    });
   });
 });

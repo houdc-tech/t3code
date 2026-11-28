@@ -16,6 +16,8 @@ import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entitie
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
 import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
+import { AutoOrchestrationRunCard } from "./AutoOrchestrationRunCard";
+import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
 import { useAppActive } from "../../lib/appState";
 import {
@@ -45,6 +47,7 @@ import {
 } from "../../lib/reserved-regions";
 import type {
   EnvironmentId,
+  ExecutionMode,
   MessageId,
   RuntimeRequestId,
   ScopedThreadRef,
@@ -52,6 +55,7 @@ import type {
   UsageLimitsReport,
   RunId,
 } from "@t3tools/contracts";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 import {
   appendCodexArtifactTemplateUsePrompt,
   type CodexArtifactTemplate,
@@ -527,6 +531,23 @@ function ThreadDetailBody(
     : "showAll";
   const queuedCount = useThreadQueuedCount(props.selectedThreadDetailRef);
   const turnSubagents = useThreadTurnSubagents(props.selectedThreadDetailRef);
+  const threadStructure = useQuietThreadStructure(
+    props.draftMode ? null : props.selectedThreadDetailRef,
+  );
+  const [executionModeOverride, setExecutionModeOverride] = useState<{
+    readonly key: string;
+    readonly mode: ExecutionMode;
+  } | null>(null);
+  const autoSettings =
+    props.serverConfig?.environment.capabilities.autoRouting === true
+      ? autoRoutingSettingsForProject(props.serverConfig.settings, props.selectedThread.projectId)
+      : undefined;
+  const currentExecutionMode =
+    autoSettings?.enabled === true
+      ? executionModeOverride?.key === selectedThreadKey
+        ? executionModeOverride.mode
+        : autoSettings.defaultExecutionMode
+      : undefined;
   const agentsSegment = resolveSubagentPillSegment(turnSubagents, messages);
   const defaultComposerEditorRef = useRef<ComposerEditorHandle>(null);
   const composerEditorRef = props.draftMode?.editorRef ?? defaultComposerEditorRef;
@@ -1755,6 +1776,30 @@ function ThreadDetailBody(
                       thread={props.selectedThread}
                       environmentId={props.environmentId}
                     />
+                    {!props.draftMode && threadStructure !== null ? (
+                      <AutoOrchestrationRunCard
+                        environmentId={props.environmentId}
+                        threadId={props.selectedThread.id}
+                        runs={threadStructure.projection.runs}
+                        turnItems={threadStructure.projection.turnItems}
+                        currentExecutionMode={currentExecutionMode}
+                        onSwitchToManual={
+                          currentExecutionMode === undefined
+                            ? undefined
+                            : () =>
+                                setExecutionModeOverride({
+                                  key: selectedThreadKey,
+                                  mode: "manual",
+                                })
+                        }
+                        onOpenChildThread={(childThreadId) =>
+                          openLinkedThread({
+                            environmentId: String(props.environmentId),
+                            threadId: String(childThreadId),
+                          })
+                        }
+                      />
+                    ) : null}
                     <ChildThreadApprovals
                       threadRef={props.selectedThreadDetailRef}
                       maxHeight={pendingUserInputMaxHeight}
@@ -2025,6 +2070,8 @@ function ThreadDetailBody(
                         onSendMessage={handleSendMessage}
                         onShowUsageLimits={showUsageLimits}
                         canSwitchProvider={props.canSwitchThreadProvider}
+                        executionModeOverride={executionModeOverride}
+                        onExecutionModeOverrideChange={setExecutionModeOverride}
                         onHeightChange={handleComposerHeightChange}
                         onEditorFocusChange={handleOwnedInputFocusChange}
                       />

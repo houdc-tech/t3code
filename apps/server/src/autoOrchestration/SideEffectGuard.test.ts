@@ -20,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   assessRunSideEffects,
+  blockedAutoRuntimeFallback,
   isFallbackableRuntimeFailure,
   latestRunErrorFailure,
 } from "./SideEffectGuard.ts";
@@ -328,5 +329,67 @@ describe("SideEffectGuard", () => {
       }),
     );
     assert.isUndefined(latestRunErrorFailure(baseRun, []));
+  });
+
+  it("reports blockedAutoRuntimeFallback only when side effects block a retryable failure", () => {
+    const autoRun: OrchestrationV2Run = {
+      ...baseRun,
+      autoRouting: {
+        taskType: "code_edit",
+        reason: "provider_priority",
+      },
+    };
+    const errorItem: OrchestrationV2TurnItem = {
+      ...baseItem,
+      id: TurnItemId.make("item:err"),
+      ordinal: 2,
+      type: "error",
+      failure: {
+        class: "usage_limit",
+        code: "429",
+        message: "Rate limit hit",
+        retryable: true,
+      },
+    };
+    const commandItem: OrchestrationV2TurnItem = {
+      ...baseItem,
+      id: TurnItemId.make("item:cmd"),
+      ordinal: 1,
+      type: "command_execution",
+      input: "git status",
+      output: "clean",
+    };
+
+    assert.isNull(blockedAutoRuntimeFallback({ runs: [autoRun], turnItems: [errorItem] }));
+    assert.deepEqual(
+      blockedAutoRuntimeFallback({ runs: [autoRun], turnItems: [commandItem, errorItem] }),
+      {
+        runId,
+        tier: "irreversible_or_unknown",
+        reason: "Run executed a shell command.",
+        failureMessage: "Rate limit hit",
+      },
+    );
+    assert.isNull(
+      blockedAutoRuntimeFallback({
+        runs: [
+          {
+            ...autoRun,
+            autoRouting: {
+              taskType: "code_edit",
+              reason: "runtime_fallback",
+              previousRunId: RunId.make("run:prev"),
+            },
+          },
+        ],
+        turnItems: [commandItem, errorItem],
+      }),
+    );
+    assert.isNull(
+      blockedAutoRuntimeFallback({
+        runs: [{ ...autoRun, status: "completed" }],
+        turnItems: [commandItem, errorItem],
+      }),
+    );
   });
 });

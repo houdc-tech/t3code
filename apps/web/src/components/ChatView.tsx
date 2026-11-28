@@ -135,7 +135,12 @@ import {
   autoRoutingSettingsForProject,
   resolveProjectSettings,
 } from "@t3tools/shared/projectSettings";
+import { blockedAutoRuntimeFallback } from "@t3tools/shared/autoSideEffectGuard";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  AutoOrchestrationRunCard,
+  autoSideEffectBlockedBannerItem,
+} from "./chat/AutoOrchestrationRunCard";
 import { resolveThreadReferenceCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { resolveTerminalSessionLabel } from "@t3tools/shared/terminalLabelsCopy";
 import { useAtomValue } from "@effect/atom-react";
@@ -1889,6 +1894,7 @@ export default function ChatView(props: ChatViewProps) {
     null,
     DismissedFallbackWindowSchema,
   );
+  const [dismissedSideEffectRunId, setDismissedSideEffectRunId] = useState<string | null>(null);
   const providerStatusDismissalKey = getProviderStatusDismissalKey(
     providerEnvironmentId,
     activeProviderStatus,
@@ -2871,6 +2877,28 @@ export default function ChatView(props: ChatViewProps) {
           ),
         ]
       : [];
+    const blockedSideEffect =
+      isServerThread && serverProjection !== null
+        ? blockedAutoRuntimeFallback({
+            runs: serverProjection.runs,
+            turnItems: serverProjection.turnItems,
+          })
+        : null;
+    const sideEffectBannerItems =
+      blockedSideEffect !== null && blockedSideEffect.runId !== dismissedSideEffectRunId
+        ? [
+            autoSideEffectBlockedBannerItem(
+              {
+                blocked: blockedSideEffect,
+                canSwitchToManual: executionMode !== undefined && executionMode !== "manual",
+                onSwitchToManual: () =>
+                  setExecutionOverride({ key: routeThreadKey, mode: "manual" }),
+                onDismiss: () => setDismissedSideEffectRunId(blockedSideEffect.runId),
+              },
+              messages,
+            ),
+          ]
+        : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
@@ -2881,6 +2909,7 @@ export default function ChatView(props: ChatViewProps) {
         ...projectCloneItems,
         ...freshSessionItems,
         ...heldSendItems,
+        ...sideEffectBannerItems,
         ...systemComposerBannerItems,
       ];
     }
@@ -2893,6 +2922,7 @@ export default function ChatView(props: ChatViewProps) {
       ...projectCloneItems,
       ...freshSessionItems,
       ...heldSendItems,
+      ...sideEffectBannerItems,
       ...systemComposerBannerItems,
       branchMismatchBannerItem(
         {
@@ -3858,6 +3888,29 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
+                    {isServerThread &&
+                    activeThreadRef !== null &&
+                    serverProjection !== null &&
+                    serverProjection.runs.some((run) => run.autoRouting !== undefined) ? (
+                      <AutoOrchestrationRunCard
+                        environmentId={environmentId}
+                        threadId={activeThreadRef.threadId}
+                        runs={serverProjection.runs}
+                        turnItems={serverProjection.turnItems}
+                        currentExecutionMode={executionMode}
+                        onSwitchToManual={
+                          executionMode === undefined
+                            ? undefined
+                            : () => setExecutionOverride({ key: routeThreadKey, mode: "manual" })
+                        }
+                        onOpenChildThread={(childThreadId) =>
+                          useRightPanelStore.getState().openThread(activeThreadRef, childThreadId)
+                        }
+                        onOpenDiff={() =>
+                          useRightPanelStore.getState().open(activeThreadRef, "diff")
+                        }
+                      />
+                    ) : null}
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>

@@ -854,11 +854,11 @@ describe("null patches at project scope", () => {
 });
 
 describe("partial object patches at project scope", () => {
-  it("preserves the effective orchestration policy per environment and project", () => {
+  it("preserves sparse autoOrchestration patches without expanding unrelated subfields", () => {
     const defaults = DEFAULT_SERVER_SETTINGS.autoOrchestration;
     const local = { ...defaults, maxReviewRounds: 0 };
     const remote = { ...defaults, allowCrossProviderDelegation: false };
-    const override = { ...local, fallbackOnStartupFailure: false };
+    const override = { fallbackOnStartupFailure: false } as const;
     const targets = [
       environment("Laptop", {
         settings: {
@@ -875,23 +875,20 @@ describe("partial object patches at project scope", () => {
       planScopedSettingsPatch(all, targets, patch).serverWrites.map(
         (write) => write.patch.autoOrchestration,
       ),
-    ).toEqual([
-      { ...local, defaultExecutionMode: "auto" },
-      { ...remote, defaultExecutionMode: "auto" },
-    ]);
+    ).toEqual([{ defaultExecutionMode: "auto" }, { defaultExecutionMode: "auto" }]);
     const scoped = planScopedSettingsPatch(project, targets, patch).serverWrites;
     expect(
       scoped.find((write) => write.environmentId === laptop.environmentId)?.patch
         .projectSettingsOverrides?.[laptopProjectId],
     ).toEqual({
-      autoOrchestration: { ...override, defaultExecutionMode: "auto" },
+      autoOrchestration: { fallbackOnStartupFailure: false, defaultExecutionMode: "auto" },
       defaultAutoPull: true,
     });
     expect(
       scoped.find((write) => write.environmentId === server.environmentId)?.patch
         .projectSettingsOverrides?.[projectId],
     ).toEqual({
-      autoOrchestration: { ...remote, defaultExecutionMode: "auto" },
+      autoOrchestration: { defaultExecutionMode: "auto" },
     });
   });
 

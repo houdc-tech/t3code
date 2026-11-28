@@ -4,9 +4,11 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 
@@ -19,6 +21,13 @@ interface Cooldown {
 const graphJson = Schema.fromJsonString(AutoGraphSnapshot);
 type GraphStoreFailure = SqlError | Schema.SchemaError;
 
+const TERMINAL_GRAPH_PHASES: ReadonlySet<AutoGraphSnapshot["phase"]> = new Set([
+  "completed",
+  "blocked",
+  "failed",
+  "cancelled",
+]);
+
 export class AutoOrchestrationStore extends Context.Service<
   AutoOrchestrationStore,
   {
@@ -28,6 +37,9 @@ export class AutoOrchestrationStore extends Context.Service<
     ) => Effect.Effect<AutoGraphSnapshot | undefined, GraphStoreFailure>;
     readonly activeGraphs: Effect.Effect<ReadonlyArray<AutoGraphSnapshot>, GraphStoreFailure>;
     readonly saveGraph: (snapshot: AutoGraphSnapshot) => Effect.Effect<boolean, GraphStoreFailure>;
+    readonly subscribeGraph: (
+      runId: RunId,
+    ) => Stream.Stream<AutoGraphSnapshot | undefined, GraphStoreFailure>;
     readonly activeCooldowns: (nowMs: number) => Effect.Effect<ReadonlyArray<Cooldown>, SqlError>;
     readonly recordCooldown: (cooldown: Cooldown, nowMs: number) => Effect.Effect<void, SqlError>;
   }
@@ -35,6 +47,7 @@ export class AutoOrchestrationStore extends Context.Service<
 
 const make = Effect.fn("AutoOrchestrationStore.make")(function* (durable: boolean) {
   const sql = yield* SqlClient.SqlClient;
+  const graphPubSub = yield* PubSub.unbounded<AutoGraphSnapshot>();
   yield* sql`PRAGMA journal_mode = WAL`;
   yield* sql`PRAGMA synchronous = NORMAL`;
   yield* sql`CREATE TABLE IF NOT EXISTS provider_cooldowns (
@@ -74,8 +87,34 @@ const make = Effect.fn("AutoOrchestrationStore.make")(function* (durable: boolea
         VALUES (${runId}, ${phase}, 0, ${snapshot}) ON CONFLICT DO NOTHING RETURNING revision`
         : yield* sql`UPDATE task_graphs SET phase = ${phase}, revision = ${revision}, snapshot = ${snapshot}
         WHERE run_id = ${runId} AND revision = ${revision - 1} RETURNING revision`;
+    if (changed.length === 1) {
+      yield* PubSub.publish(graphPubSub, graph);
+    }
     return changed.length === 1;
   });
+
+  const subscribeGraph = (
+    runId: RunId,
+  ): Stream.Stream<AutoGraphSnapshot | undefined, GraphStoreFailure> =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const subscription = yield* PubSub.subscribe(graphPubSub);
+        const initial = yield* loadGraph(runId);
+        if (initial !== undefined && TERMINAL_GRAPH_PHASES.has(initial.phase)) {
+          return Stream.make(initial);
+        }
+        let lastRevision = initial?.revision ?? -1;
+        const updates = Stream.fromSubscription(subscription).pipe(
+          Stream.filter((snapshot) => {
+            if (snapshot.runId !== runId || snapshot.revision <= lastRevision) return false;
+            lastRevision = snapshot.revision;
+            return true;
+          }),
+          Stream.takeUntil((snapshot) => TERMINAL_GRAPH_PHASES.has(snapshot.phase)),
+        );
+        return Stream.concat(Stream.make(initial), updates);
+      }),
+    );
 
   const activeCooldowns = Effect.fn("AutoOrchestrationStore.activeCooldowns")(function* (
     nowMs: number,
@@ -102,6 +141,7 @@ const make = Effect.fn("AutoOrchestrationStore.make")(function* (durable: boolea
     loadGraph,
     activeGraphs,
     saveGraph,
+    subscribeGraph,
     activeCooldowns,
     recordCooldown,
   });

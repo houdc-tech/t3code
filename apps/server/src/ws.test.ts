@@ -34,6 +34,7 @@ import {
   ProviderThreadId,
   RunId,
   SourceControlRepositoryError,
+  ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -76,6 +77,7 @@ import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import * as AutoOrchestrationStore from "./autoOrchestration/AutoOrchestrationStore.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -3189,4 +3191,128 @@ it.effect("a session that can only read sees a workflow run but cannot steer it"
     );
     assert.deepEqual(calls, []);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.effect(
+  "subscribeAutoGraph enforces thread ownership and read scope for bounded DAG updates",
+  () =>
+    Effect.gen(function* () {
+      const ownerThreadId = ThreadId.make("thread-auto-owner");
+      const otherThreadId = ThreadId.make("thread-auto-other");
+      const runId = RunId.make("run-auto-stream");
+      const autoGraphRpcs = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            typeof ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph
+          > => tag !== ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph,
+        ),
+      );
+      const makeGraphClient = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+        Effect.gen(function* () {
+          const serverBrowser = yield* ServerBrowser.ServerBrowser;
+          return yield* RpcTest.makeClient(autoGraphRpcs).pipe(
+            Effect.provide(
+              layerWsRpc(
+                {
+                  sessionId: AuthSessionId.make("auto-graph-test"),
+                  subject: "auto-graph-test",
+                  method: "browser-session-cookie",
+                  scopes: [...scopes],
+                },
+                {},
+                serverBrowser,
+                () => Effect.void,
+                { secretReferences: true },
+              ).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    layerUnusedConfigRpcServices,
+                    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+                    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+                    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+                    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+                    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                      namedProjectsRoot: "/unused",
+                    }),
+                    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+                    Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+                    Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+                    Layer.mock(Workflows.Workflows)({}),
+                    ServerSettings.layerTest({}),
+                    Layer.mock(AutoOrchestrationStore.AutoOrchestrationStore)({
+                      durable: false,
+                      subscribeGraph: (requestedRunId) =>
+                        requestedRunId === runId
+                          ? Stream.make({
+                              runId,
+                              threadId: ownerThreadId,
+                              revision: 1,
+                              startedAtMs: 1_000,
+                              phase: "completed",
+                              plan: {
+                                tasks: [
+                                  {
+                                    id: "impl",
+                                    title: "Implement fix",
+                                    task: "Update code",
+                                    kind: "implementation",
+                                    dependsOn: [],
+                                    ownedPaths: ["src/app.ts"],
+                                  },
+                                ],
+                              },
+                              tasks: [
+                                {
+                                  id: "impl",
+                                  status: "completed",
+                                  result: "Applied fix",
+                                },
+                              ],
+                            })
+                          : Stream.make(undefined),
+                    }),
+                  ),
+                ),
+                Layer.merge(RpcAuthorization.layer(scopes)),
+              ),
+            ),
+          );
+        });
+
+      const reader = yield* makeGraphClient([AuthOrchestrationReadScope]);
+      const owned = [
+        ...(yield* Stream.runCollect(
+          reader[ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph]({
+            threadId: ownerThreadId,
+            runId,
+          }),
+        )),
+      ];
+      assert.equal(owned.length, 1);
+      assert.equal(owned[0]?.runId, runId);
+      assert.equal(owned[0]?.tasks[0]?.title, "Implement fix");
+
+      const foreign = [
+        ...(yield* Stream.runCollect(
+          reader[ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph]({
+            threadId: otherThreadId,
+            runId,
+          }),
+        )),
+      ];
+      assert.deepEqual(foreign, [null]);
+
+      const unauthenticated = yield* makeGraphClient([]);
+      const denied = yield* Stream.runCollect(
+        unauthenticated[ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph]({
+          threadId: ownerThreadId,
+          runId,
+        }),
+      ).pipe(Effect.flip);
+      assert.equal(denied._tag, "EnvironmentAuthorizationError");
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

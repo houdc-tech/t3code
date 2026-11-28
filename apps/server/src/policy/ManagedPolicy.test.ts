@@ -6,6 +6,7 @@ import * as Path from "effect/Path";
 
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
 } from "@t3tools/contracts";
@@ -489,6 +490,62 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
             Effect.flip,
           );
         }
+      }),
+  );
+
+  it.effect(
+    "enforces locked autoOrchestration subfields while allowing sparse project overrides on unlocked fields",
+    () =>
+      Effect.gen(function* () {
+        const policy = yield* loadFrom(
+          JSON.stringify({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: {
+              "autoOrchestration.allowCrossProviderDelegation": { value: false, locked: true },
+            },
+          }),
+        );
+        const projectId = ProjectId.make("project-auto");
+        const unlockedOverride = {
+          projectSettingsOverrides: {
+            [projectId]: {
+              autoOrchestration: { defaultExecutionMode: "auto" as const },
+            },
+          },
+        };
+        const current = DEFAULT_SERVER_SETTINGS;
+        const nextAllowed = {
+          ...current,
+          ...unlockedOverride,
+        };
+        const allowed = policy.settings.vetWrite(current, nextAllowed, unlockedOverride);
+        assert.equal(allowed._tag, "Allowed");
+        if (allowed._tag === "Allowed") {
+          const applied = policy.settings.applyLocks(allowed.settings);
+          assert.isFalse(applied.autoOrchestration.allowCrossProviderDelegation);
+          assert.equal(
+            applied.projectSettingsOverrides[projectId]?.autoOrchestration?.defaultExecutionMode,
+            "auto",
+          );
+        }
+
+        const lockedOverridePatch = {
+          projectSettingsOverrides: {
+            [projectId]: {
+              autoOrchestration: { allowCrossProviderDelegation: true },
+            },
+          },
+        };
+        const lockedResult = policy.settings.vetWrite(
+          current,
+          { ...current, ...lockedOverridePatch },
+          lockedOverridePatch,
+        );
+        assert.deepEqual(lockedResult, {
+          _tag: "Locked",
+          path: "autoOrchestration.allowCrossProviderDelegation",
+        });
       }),
   );
 });

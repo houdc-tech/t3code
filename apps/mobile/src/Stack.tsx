@@ -114,6 +114,7 @@ import { SettingsLanguageRouteScreen } from "./features/settings/SettingsLanguag
 import {
   SettingsEnvironmentMaintenanceRouteScreen,
   SettingsThreadsRouteScreen,
+  SettingsOrchestrationRouteScreen,
   SettingsWorktreesRouteScreen,
   SettingsEnvironmentSourceControlRouteScreen,
 } from "./features/settings/SettingsServerControlsRouteScreen";
@@ -182,6 +183,7 @@ const ROUTE_TITLES: Readonly<Record<string, string>> = {
   SettingsEnvironmentMaintenance: msg("Maintenance"),
   SettingsNotifications: msg("Notifications"),
   SettingsThreads: msg("Threads"),
+  SettingsOrchestration: msg("Orchestration"),
   SettingsAbout: msg("About"),
   SettingsEnvironmentNew: msg("Add Environment"),
   SettingsArchive: msg("Archive", { $context: "noun, settings page of archived threads" }),
@@ -303,6 +305,11 @@ const SETTINGS_SCREENS = {
   SettingsThreads: createNativeStackScreen({
     screen: SettingsThreadsRouteScreen,
     linking: "settings/thread-preferences",
+    options: settingsPage(),
+  }),
+  SettingsOrchestration: createNativeStackScreen({
+    screen: SettingsOrchestrationRouteScreen,
+    linking: "settings/orchestration",
     options: settingsPage(),
   }),
   SettingsAbout: createNativeStackScreen({

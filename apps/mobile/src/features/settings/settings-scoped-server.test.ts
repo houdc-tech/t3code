@@ -67,11 +67,11 @@ function environment(environmentId: EnvironmentId, settings: ServerSettings): Se
 }
 
 describe("mobile project settings scope", () => {
-  it("keeps each target's orchestration policy when changing one field", () => {
+  it("preserves sparse autoOrchestration patches when changing one field", () => {
     const defaults = DEFAULT_SERVER_SETTINGS.autoOrchestration;
     const first = { ...defaults, maxReviewRounds: 0 };
     const second = { ...defaults, allowCrossProviderDelegation: false };
-    const scoped = { ...first, fallbackOnStartupFailure: false };
+    const scoped = { fallbackOnStartupFailure: false } as const;
     const environments = [
       environment(firstId, {
         ...DEFAULT_SERVER_SETTINGS,
@@ -88,11 +88,11 @@ describe("mobile project settings scope", () => {
     ).toEqual([
       {
         environmentId: firstId,
-        patch: { autoOrchestration: { ...first, defaultExecutionMode: "auto" } },
+        patch: { autoOrchestration: { defaultExecutionMode: "auto" } },
       },
       {
         environmentId: secondId,
-        patch: { autoOrchestration: { ...second, defaultExecutionMode: "auto" } },
+        patch: { autoOrchestration: { defaultExecutionMode: "auto" } },
       },
     ]);
     const projects = [
@@ -112,7 +112,7 @@ describe("mobile project settings scope", () => {
           projectSettingsOverrides: {
             [firstProject]: {
               defaultAutoPull: true,
-              autoOrchestration: { ...scoped, defaultExecutionMode: "auto" },
+              autoOrchestration: { fallbackOnStartupFailure: false, defaultExecutionMode: "auto" },
             },
           },
         },
@@ -121,7 +121,7 @@ describe("mobile project settings scope", () => {
         environmentId: secondId,
         patch: {
           projectSettingsOverrides: {
-            [secondProject]: { autoOrchestration: { ...second, defaultExecutionMode: "auto" } },
+            [secondProject]: { autoOrchestration: { defaultExecutionMode: "auto" } },
           },
         },
       },

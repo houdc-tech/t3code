@@ -1,8 +1,9 @@
 import {
+  type AutoOrchestrationSettingsPatch,
   type ModelSelection,
-  type AutoOrchestrationSettings,
   type ServerSettingsPatch,
   type ExecutionMode,
+  mergeAutoOrchestrationSettings,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectFileBackedSettingKey,
@@ -23,17 +24,7 @@ import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
 
 export type ProjectSettingSource = "environment" | "project" | "t3.json";
 
-export type ScopedOrchestrationSettingsPatch = Partial<
-  Pick<
-    AutoOrchestrationSettings,
-    | "enabled"
-    | "defaultExecutionMode"
-    | "allowCrossProviderDelegation"
-    | "fallbackOnStartupFailure"
-    | "fallbackOnRuntimeFailure"
-    | "reviewPolicy"
-  >
->;
+export type ScopedOrchestrationSettingsPatch = AutoOrchestrationSettingsPatch;
 
 // Clients complete these edits from each target's effective value before sending a replacement.
 export type ScopedServerSettingsPatch = Omit<ServerSettingsPatch, "autoOrchestration"> & {
@@ -60,9 +51,9 @@ export function autoRoutingSettingsForProject(
   settings: ServerSettings | undefined,
   projectId: ProjectId,
 ) {
-  return (
-    settings?.projectSettingsOverrides[projectId]?.autoOrchestration ?? settings?.autoOrchestration
-  );
+  return settings === undefined
+    ? undefined
+    : resolveProjectSettings(settings, projectId).settings.autoOrchestration;
 }
 
 export function usesAutoRoutingByDefault(
@@ -209,7 +200,13 @@ function resolveProjectOverrides(
         continue;
       }
     }
-    effective[key] = value;
+    effective[key] =
+      key === "autoOrchestration"
+        ? mergeAutoOrchestrationSettings(
+            settings.autoOrchestration,
+            value as AutoOrchestrationSettingsPatch,
+          )
+        : value;
     sources[key] = "project";
   }
   const textGeneration = effective.textGenerationModelSelection as ModelSelection;

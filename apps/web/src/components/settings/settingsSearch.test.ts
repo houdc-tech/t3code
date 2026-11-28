@@ -458,6 +458,16 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/storage", "")).toBe("/settings/maintenance");
     expect(movedSettingsPath("/settings/integrations", "devices")).toBe("/settings/devices");
     expect(movedSettingsPath("/settings/beta", "")).toBe("/settings/labs");
+    expect(movedSettingsPath("/settings/threads", "auto-orchestration")).toBe(
+      "/settings/orchestration",
+    );
+  });
+
+  it("indexes orchestration settings on their dedicated route", () => {
+    expect(searchSettings("orchestration").map((item) => item.to)).toContain(
+      "/settings/orchestration",
+    );
+    expect(movedSettingsPath("/settings/threads", "response-streaming")).toBeNull();
   });
 
   it("leaves current pages alone", () => {

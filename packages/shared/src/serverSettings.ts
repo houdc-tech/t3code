@@ -13,6 +13,7 @@ import {
   resolveTextGenerationSelectionEnabled,
   textGeneratorForSelection,
   isProviderTextGenerationCapable,
+  mergeAutoOrchestrationSettings,
   type ModelSelection,
   type ProjectId,
   type ProjectScopedServerSettingKey,
@@ -506,7 +507,14 @@ export function applyServerSettingsPatch(
   const nextWithReplacementsBase = {
     ...next,
     favorites,
-    ...(autoOrchestration === undefined ? {} : { autoOrchestration }),
+    ...(autoOrchestration === undefined
+      ? {}
+      : {
+          autoOrchestration: mergeAutoOrchestrationSettings(
+            current.autoOrchestration,
+            autoOrchestration,
+          ),
+        }),
     providerModelPreferences: nextModelPreferences,
     ...(worktreeCleanupPatch === undefined
       ? {}

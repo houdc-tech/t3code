@@ -47,6 +47,10 @@
       "types": "./src/contractLabels.ts",
       "default": "./src/contractLabels.ts"
     },
+    "./autoOrchestration": {
+      "types": "./src/autoOrchestration.ts",
+      "default": "./src/autoOrchestration.ts"
+    },
     "./workflows": {
       "types": "./src/workflows.ts",
       "default": "./src/workflows.ts"

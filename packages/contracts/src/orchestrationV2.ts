@@ -63,7 +63,11 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { AutoRoutingDecision, AutoRoutingPreference } from "./autoOrchestration.ts";
+import {
+  AutoGraphSummary,
+  AutoRoutingDecision,
+  AutoRoutingPreference,
+} from "./autoOrchestration.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -4156,6 +4160,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   subscribeThread: "orchestration.subscribeThread",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
+  subscribeAutoGraph: "orchestration.subscribeAutoGraph",
 } as const;
 
 export const OrchestrationV2SubscribeCommandOutputInput = Schema.Struct({
@@ -4194,6 +4199,23 @@ export const OrchestrationV2PromptSuggestion = Schema.NullOr(
   Schema.Struct({ runId: RunId, text: Schema.String }),
 );
 export type OrchestrationV2PromptSuggestion = typeof OrchestrationV2PromptSuggestion.Type;
+
+export const OrchestrationV2SubscribeAutoGraphInput = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+});
+export type OrchestrationV2SubscribeAutoGraphInput =
+  typeof OrchestrationV2SubscribeAutoGraphInput.Type;
+
+export class OrchestrationV2AutoGraphError extends Schema.TaggedError<OrchestrationV2AutoGraphError>()(
+  "OrchestrationV2AutoGraphError",
+  {
+    threadId: ThreadId,
+    runId: RunId,
+    message: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
 
 export const OrchestrationV2ArchivedShellSnapshot = Schema.Struct({
   schemaVersion: PositiveInt,
@@ -4886,6 +4908,10 @@ export const OrchestrationV2RpcSchemas = {
   subscribePromptSuggestion: {
     input: OrchestrationV2SubscribePromptSuggestionInput,
     output: OrchestrationV2PromptSuggestion,
+  },
+  subscribeAutoGraph: {
+    input: OrchestrationV2SubscribeAutoGraphInput,
+    output: Schema.NullOr(AutoGraphSummary),
   },
 } as const;
 

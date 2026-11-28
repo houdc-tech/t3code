@@ -29,6 +29,7 @@ export type SettingsPath =
   | "/settings/snap-shot"
   | "/settings/providers"
   | "/settings/threads"
+  | "/settings/orchestration"
   | "/settings/browser"
   | "/settings/devices"
   | "/settings/scheduled-tasks"
@@ -107,6 +108,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
   "/settings/threads": msg("Threads"),
+  "/settings/orchestration": msg("Orchestration"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
@@ -157,6 +159,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     paths: [
       "/settings/providers",
       "/settings/threads",
+      "/settings/orchestration",
       "/settings/browser",
       "/settings/devices",
       "/settings/scheduled-tasks",
@@ -787,8 +790,44 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "auto-orchestration",
     title: msg("Auto Orchestration"),
-    to: "/settings/threads",
+    to: "/settings/orchestration",
     scope: "project-defaults",
+    searchTerms: [msg("auto routing multi agent cross provider fallback")],
+  },
+  {
+    id: "orchestration-default-mode",
+    title: msg("Default execution mode"),
+    to: "/settings/orchestration",
+    scope: "project-defaults",
+    searchTerms: [msg("manual auto multi-agent execution mode")],
+  },
+  {
+    id: "orchestration-models",
+    title: msg("Classifier model"),
+    to: "/settings/orchestration",
+    scope: "project-defaults",
+    searchTerms: [msg("router planner fallback chain model")],
+  },
+  {
+    id: "orchestration-task-preferences",
+    title: msg("Task preferences"),
+    to: "/settings/orchestration",
+    scope: "project-defaults",
+    searchTerms: [msg("task primary backup fallback chain")],
+  },
+  {
+    id: "orchestration-provider-policies",
+    title: msg("Provider policies"),
+    to: "/settings/orchestration",
+    scope: "project-defaults",
+    searchTerms: [msg("provider priority preferred model allowed tasks")],
+  },
+  {
+    id: "orchestration-budgets",
+    title: msg("Max concurrent tasks"),
+    to: "/settings/orchestration",
+    scope: "project-defaults",
+    searchTerms: [msg("delegation depth timeout token budget max runs")],
   },
   {
     id: "response-streaming",
@@ -1549,6 +1588,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/keybindings": null,
   "/settings/providers": null,
   "/settings/threads": null,
+  "/settings/orchestration": null,
   "/settings/browser": null,
   "/settings/devices": null,
   "/settings/source-control": "environment-defaults",
@@ -1573,12 +1613,14 @@ const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
   "/settings/source-control",
   "/settings/connections",
+  "/settings/threads",
   ...Object.keys(RENAMED_SETTINGS_PATHS),
 ]);
 // Section anchors that moved but are not search results themselves.
 const MOVED_SECTION_ANCHORS: Readonly<Record<string, SettingsPath>> = {
   "authorized-clients": "/settings/access",
   "text-generation": "/settings/threads",
+  "auto-orchestration": "/settings/orchestration",
   about: "/settings/about",
 };
 

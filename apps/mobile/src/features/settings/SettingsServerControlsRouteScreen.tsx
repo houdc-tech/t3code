@@ -47,10 +47,11 @@ import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
 import { supportsSharedSettingsSync } from "@t3tools/client-runtime/state/shared-settings";
 
-type SettingsPage = "threads" | "source-control" | "worktrees" | "maintenance";
+type SettingsPage = "threads" | "orchestration" | "source-control" | "worktrees" | "maintenance";
 
 const PAGE_TITLES: Record<SettingsPage, string> = {
   threads: msg("Threads", { $context: "settings page title" }),
+  orchestration: msg("Orchestration"),
   "source-control": msg("Source control & issues"),
   worktrees: msg("Worktrees"),
   maintenance: msg("Maintenance"),
@@ -58,7 +59,6 @@ const PAGE_TITLES: Record<SettingsPage, string> = {
 
 const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettingKey[]> = {
   threads: [
-    "autoOrchestration",
     "defaultThreadEnvMode",
     "defaultRuntimeMode",
     "responseStreamingMode",
@@ -66,6 +66,7 @@ const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettin
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
   ],
+  orchestration: ["autoOrchestration"],
   "source-control": ["defaultAutoPull", "removeAgentCreditsOnMerge"],
   worktrees: [
     "newWorktreesStartFromOrigin",
@@ -171,6 +172,10 @@ function planServerSettingsWrites(
 
 export function SettingsThreadsRouteScreen() {
   return <ServerSettingsDetail page="threads" />;
+}
+
+export function SettingsOrchestrationRouteScreen() {
+  return <ServerSettingsDetail page="orchestration" />;
 }
 
 export function SettingsEnvironmentSourceControlRouteScreen() {
@@ -375,11 +380,6 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     />
                   ))}
                 </SettingsSection>
-                <AutoOrchestrationSettingsSections
-                  targets={displayTargets}
-                  disabled={disabled}
-                  write={write}
-                />
                 <SettingsSection
                   title={gt("Response streaming")}
                   footer={managed("responseStreamingMode")}
@@ -527,6 +527,14 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                   onChange={write}
                 />
               </>
+            ) : null}
+
+            {props.page === "orchestration" ? (
+              <AutoOrchestrationSettingsSections
+                targets={displayTargets}
+                disabled={disabled}
+                write={write}
+              />
             ) : null}
 
             {props.page === "maintenance" ? (

@@ -23,6 +23,10 @@
       "types": "./src/orchestrationV2ThreadError.ts",
       "import": "./src/orchestrationV2ThreadError.ts"
     },
+    "./autoSideEffectGuard": {
+      "types": "./src/autoSideEffectGuard.ts",
+      "import": "./src/autoSideEffectGuard.ts"
+    },
     "./delimitedPreview": {
       "types": "./src/delimitedPreview.ts",
       "import": "./src/delimitedPreview.ts"

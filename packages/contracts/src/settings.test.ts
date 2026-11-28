@@ -24,11 +24,19 @@ import {
   ServerSettingsPatch,
   withIdleCompaction,
 } from "./settings.ts";
+import {
+  AutoGraphSnapshot,
+  mergeAutoOrchestrationOverride,
+  mergeAutoOrchestrationSettings,
+  toAutoGraphSummary,
+} from "./autoOrchestration.ts";
+import { RunId, ThreadId } from "./baseSchemas.ts";
 
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
+const decodeAutoGraphSnapshot = Schema.decodeUnknownSync(AutoGraphSnapshot);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
 // The environment variable shape builds released before secret references decode.
@@ -553,5 +561,118 @@ describe("server model preferences", () => {
     const input = { favorites: [], providerModelPreferences: {} };
     expect(encodeServerSettings(decodeServerSettings(input))).toMatchObject(input);
     expect(decodeServerSettingsPatch(input)).toEqual(input);
+  });
+});
+
+describe("sparse autoOrchestration patches and AutoGraphSummary", () => {
+  it("merges sparse autoOrchestration patches and null deletions cleanly", () => {
+    const projectId = ProjectId.make("project-auto");
+    const patch = decodeServerSettingsPatch({
+      autoOrchestration: { fallbackOnRuntimeFailure: false, delegation: { maxConcurrentTasks: 6 } },
+      projectSettingsOverrides: {
+        [projectId]: {
+          autoOrchestration: { reviewPolicy: "always", maxReviewRounds: 1 },
+        },
+      },
+    });
+    expect(patch.autoOrchestration).toEqual({
+      fallbackOnRuntimeFailure: false,
+      delegation: { maxConcurrentTasks: 6 },
+    });
+    expect(patch.projectSettingsOverrides?.[projectId]?.autoOrchestration).toEqual({
+      reviewPolicy: "always",
+      maxReviewRounds: 1,
+    });
+
+    const codex = ProviderInstanceId.make("codex");
+    const first = mergeAutoOrchestrationOverride(undefined, {
+      enabled: true,
+      routerModelSelection: { instanceId: codex, model: "gpt-5" },
+      delegation: { maxEstimatedTokens: 100_000 },
+    });
+    const next = mergeAutoOrchestrationOverride(first, {
+      fallbackOnRuntimeFailure: false,
+      routerModelSelection: null,
+      delegation: { maxConcurrentTasks: 4, maxEstimatedTokens: null },
+    });
+    expect(next).toEqual({
+      enabled: true,
+      fallbackOnRuntimeFailure: false,
+      routerModelSelection: null,
+      delegation: { maxConcurrentTasks: 4, maxEstimatedTokens: null },
+    });
+
+    if (next !== undefined) {
+      const effective = mergeAutoOrchestrationSettings(
+        {
+          ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+          routerModelSelection: { instanceId: codex, model: "gpt-5" },
+          delegation: {
+            ...DEFAULT_SERVER_SETTINGS.autoOrchestration.delegation,
+            maxEstimatedTokens: 50_000,
+          },
+        },
+        next,
+      );
+      expect(effective.fallbackOnRuntimeFailure).toBe(false);
+      expect(effective.routerModelSelection).toBeUndefined();
+      expect(effective.delegation.maxConcurrentTasks).toBe(4);
+      expect(effective.delegation.maxEstimatedTokens).toBeUndefined();
+      expect(effective.delegation.maxDepth).toBe(
+        DEFAULT_SERVER_SETTINGS.autoOrchestration.delegation.maxDepth,
+      );
+    }
+  });
+
+  it("caps AutoGraphSummary task results at 500 chars and flags same-provider review", () => {
+    const codex = ProviderInstanceId.make("codex");
+    const longResult = "x".repeat(700);
+    const snapshot = decodeAutoGraphSnapshot({
+      runId: RunId.make("run:graph"),
+      threadId: ThreadId.make("thread:graph"),
+      revision: 3,
+      startedAtMs: 1_000,
+      phase: "completed",
+      integrationBranch: "t3-auto/feature",
+      plan: {
+        tasks: [
+          {
+            id: "impl",
+            title: "Implement feature",
+            task: "Edit module",
+            kind: "implementation",
+            dependsOn: [],
+            ownedPaths: ["src/a.ts"],
+          },
+          {
+            id: "rev",
+            title: "Review change",
+            task: "Check diff",
+            kind: "review",
+            dependsOn: ["impl"],
+            ownedPaths: [],
+          },
+        ],
+      },
+      tasks: [
+        {
+          id: "impl",
+          status: "completed",
+          selection: { instanceId: codex, model: "gpt-5" },
+          result: longResult,
+        },
+        {
+          id: "rev",
+          status: "completed",
+          selection: { instanceId: codex, model: "gpt-5" },
+          result: "LGTM",
+        },
+      ],
+    });
+    const summary = toAutoGraphSummary(snapshot);
+    expect(summary.tasks[0]?.result?.length).toBe(500);
+    expect(summary.tasks[0]?.result?.endsWith("…")).toBe(true);
+    expect(summary.tasks[1]?.sameProviderReview).toBe(true);
+    expect(summary.integrationBranch).toBe("t3-auto/feature");
   });
 });

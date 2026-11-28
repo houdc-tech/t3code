@@ -6,6 +6,7 @@ import {
   globalIdleCompaction,
   idleCompactionPatch,
   isNullableProjectSettingsOverride,
+  mergeAutoOrchestrationOverride,
   readsIdleCompactionModes,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type ProjectId,
@@ -285,15 +286,8 @@ function forDestination(
   previous: ServerSettings,
   patch: ScopedServerSettingsPatch,
 ): ServerSettingsPatch {
-  const { autoOrchestration, ...otherSettings } = patch;
-  const complete = {
-    ...otherSettings,
-    ...(autoOrchestration === undefined
-      ? {}
-      : { autoOrchestration: { ...previous.autoOrchestration, ...autoOrchestration } }),
-  };
-  if (complete.idleCompaction === undefined) return complete;
-  const { idleCompaction, compactIdleThreads: _legacy, ...rest } = complete;
+  if (patch.idleCompaction === undefined) return patch;
+  const { idleCompaction, compactIdleThreads: _legacy, ...rest } = patch;
   return { ...rest, ...idleCompactionPatch(previous, idleCompaction) };
 }
 
@@ -351,6 +345,15 @@ export function planScopedSettingsPatch(
                   !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)
                 ) {
                   delete next[key];
+                  continue;
+                }
+                if (key === "autoOrchestration" && serverPatch.autoOrchestration !== undefined) {
+                  const merged = mergeAutoOrchestrationOverride(
+                    current.autoOrchestration,
+                    serverPatch.autoOrchestration,
+                  );
+                  if (merged === undefined) delete next[key];
+                  else next[key] = merged;
                   continue;
                 }
                 const base: unknown = effective[key as keyof ServerSettings];

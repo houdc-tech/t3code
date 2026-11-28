@@ -1,6 +1,7 @@
 import {
   isManagedSettingPath,
   isNullableProjectSettingsOverride,
+  mergeAutoOrchestrationOverride,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   type EnvironmentId,
   type ProjectId,
@@ -73,19 +74,10 @@ export function planMobileScopedSettingsPatch(
   projectSelected: boolean,
   patch: ScopedServerSettingsPatch,
 ) {
-  const completeFor = (target: ScopedMobileSettingsTarget): ServerSettingsPatch => {
-    const { autoOrchestration, ...otherSettings } = patch;
-    return {
-      ...otherSettings,
-      ...(autoOrchestration === undefined
-        ? {}
-        : { autoOrchestration: { ...target.settings.autoOrchestration, ...autoOrchestration } }),
-    };
-  };
   if (!projectSelected) {
     return targets.map((target) => ({
       environmentId: target.environment.environmentId,
-      patch: completeFor(target),
+      patch: patch as ServerSettingsPatch,
     }));
   }
   const keys = Object.keys(patch);
@@ -101,12 +93,19 @@ export function planMobileScopedSettingsPatch(
     const current =
       target.environment.serverConfig.settings.projectSettingsOverrides[target.projectId] ?? {};
     const next: Record<string, unknown> = { ...current };
-    for (const [key, value] of Object.entries(completeFor(target))) {
+    for (const [key, value] of Object.entries(patch)) {
       if (
         value === null &&
         !isNullableProjectSettingsOverride(key as ProjectScopedServerSettingKey)
       ) {
         delete next[key];
+      } else if (key === "autoOrchestration" && patch.autoOrchestration !== undefined) {
+        const merged = mergeAutoOrchestrationOverride(
+          current.autoOrchestration,
+          patch.autoOrchestration,
+        );
+        if (merged === undefined) delete next.autoOrchestration;
+        else next.autoOrchestration = merged;
       } else {
         next[key] = value;
       }

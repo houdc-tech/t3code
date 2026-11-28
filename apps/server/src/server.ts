@@ -952,7 +952,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer.pipe(Layer.provide(layerAutoRouter)),
+    Ws.layer.pipe(Layer.provide(layerAutoRouter), Layer.provide(layerAutoOrchestrationStore)),
     speechStreamRouteLayer,
   ),
   McpHttpServer.layer.pipe(

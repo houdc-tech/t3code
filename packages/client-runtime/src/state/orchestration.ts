@@ -2,12 +2,14 @@ import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  type AutoGraphSummary,
   type EnvironmentId,
   type ThreadId,
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
   type OrchestrationV2GetTurnItemInput,
 } from "@t3tools/contracts";
+import { isAutoGraphTerminalPhase } from "../autoOrchestration.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -180,6 +182,15 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
         label: "environment-data:orchestration-v2:prompt-suggestion",
         tag: ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
         idleTtlMs: 0,
+      }),
+      // On-demand bounded Multi-Agent DAG summary for one expanded/active run only.
+      autoGraph: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+        label: "environment-data:orchestration-v2:auto-graph",
+        tag: ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph,
+        idleTtlMs: 0,
+        completeWhen: (summary: AutoGraphSummary | null) =>
+          summary === null || isAutoGraphTerminalPhase(summary.phase),
+        completedTtlMs: 5 * 60_000,
       }),
     },
     turnDiff: createEnvironmentRpcQueryAtomFamily(runtime, {

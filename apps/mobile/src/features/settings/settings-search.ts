@@ -114,6 +114,17 @@ const SETTINGS_SEARCH_TERMS = {
     msg("auto-resume", { $context: "settings search keyword" }),
     msg("thread behavior", { $context: "settings search keyword" }),
   ],
+  SettingsOrchestration: [
+    msg("orchestration", { $context: "settings search keyword" }),
+    msg("auto orchestration", { $context: "settings search keyword" }),
+    msg("multi-agent", { $context: "settings search keyword" }),
+    msg("fallback", { $context: "settings search keyword" }),
+    msg("review", { $context: "settings search keyword" }),
+    msg("delegation", { $context: "settings search keyword" }),
+    msg("budget", { $context: "settings search keyword" }),
+    msg("router", { $context: "settings search keyword" }),
+    msg("planner", { $context: "settings search keyword" }),
+  ],
   SettingsFollowUp: [
     msg("follow-ups", { $context: "settings search keyword" }),
     msg("queue", { $context: "settings search keyword" }),

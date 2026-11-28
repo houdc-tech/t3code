@@ -17,6 +17,7 @@ import {
   RunId,
   RuntimeRequestId,
   ServerConfig,
+  type ServerConfigStreamEvent,
   ThreadId,
   TurnItemId,
   WS_METHODS,
@@ -113,6 +114,7 @@ const makeServerConfig = (
   supportsIssues = false,
   autoRouting = false,
   multiAgentRouting = false,
+  managedPolicy?: ServerConfig["managedPolicy"],
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -141,6 +143,7 @@ const makeServerConfig = (
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
+    ...(managedPolicy === undefined ? {} : { managedPolicy }),
   }),
   keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
 });
@@ -431,6 +434,7 @@ const json = (body: unknown, status = 200) =>
 
 // Keyed by thread id: a live thread subscription's queue, for pushing events to it.
 const threadSubscribers = new Map<string, Queue.Queue<OrchestrationV2ThreadStreamItem>>();
+const serverConfigSubscribers = new Set<Queue.Queue<ServerConfigStreamEvent>>();
 let terminalMetadataSubscriber: Queue.Queue<TerminalMetadataStreamEvent> | null = null;
 let shellSubscriber: Queue.Queue<OrchestrationV2ShellStreamItem> | null = null;
 let threads: ReadonlyArray<FakeThread> = [];
@@ -458,6 +462,29 @@ const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>
       return Stream.fromQueue(queue);
     }),
   );
+
+const subscribeServerConfigStream = () =>
+  subscribe<ServerConfigStreamEvent>(
+    [{ version: 1, type: "snapshot", config: serverConfig() }],
+    (queue) => {
+      serverConfigSubscribers.add(queue);
+      return () => {
+        serverConfigSubscribers.delete(queue);
+      };
+    },
+  );
+
+const publishServerConfigSnapshot = () => {
+  if (serverConfigSubscribers.size === 0) return;
+  const event: ServerConfigStreamEvent = {
+    version: 1,
+    type: "snapshot",
+    config: serverConfig(),
+  };
+  for (const queue of serverConfigSubscribers) {
+    Queue.offerUnsafe(queue, event);
+  }
+};
 
 const handlers: Record<string, (input: never) => unknown> = {
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
@@ -559,8 +586,7 @@ const handlers: Record<string, (input: never) => unknown> = {
         if (vcsStatusSubscriber === queue) vcsStatusSubscriber = null;
       };
     }),
-  [WS_METHODS.subscribeServerConfig]: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+  [WS_METHODS.subscribeServerConfig]: subscribeServerConfigStream,
 };
 
 // Unanswered calls stay pending, like a server that has not replied yet.
@@ -576,8 +602,7 @@ const client = new Proxy(handlers, {
 const session: EnvironmentConnectionLease["session"] = {
   client: client as unknown as WsRpcProtocolClient,
   initialConfig: Effect.sync(serverConfig),
-  subscribeServerConfig: () =>
-    subscribe([{ version: 1 as const, type: "snapshot" as const, config: serverConfig() }]),
+  subscribeServerConfig: subscribeServerConfigStream,
   ready: Effect.void,
   probe: Effect.void,
   inboundFrames: Effect.succeed(0),
@@ -618,6 +643,7 @@ export function installFakeEnvironment(
     readonly acceptCommands?: boolean;
     readonly autoRouting?: boolean;
     readonly multiAgentRouting?: boolean;
+    readonly managedPolicy?: ServerConfig["managedPolicy"];
     readonly keybindings?: ResolvedKeybindingsConfig;
     readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
@@ -632,9 +658,11 @@ export function installFakeEnvironment(
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       options?.autoRouting,
       options?.multiAgentRouting,
+      options?.managedPolicy,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
+  publishServerConfigSnapshot();
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
@@ -668,6 +696,7 @@ export function installFakeEnvironment(
       globalThis.fetch = realFetch;
       threads = [];
       baseServerConfig = makeServerConfig([CODEX_PROVIDER]);
+      publishServerConfigSnapshot();
       dispatched = [];
       acceptCommands = false;
       projects = [project];

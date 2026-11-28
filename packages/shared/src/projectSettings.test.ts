@@ -7,6 +7,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 import { createModelSelection } from "./model.ts";
 import {
+  autoRoutingSettingsForProject,
   clearProjectSettingsOverrides,
   hasProjectSettingsOverrides,
   resolveNewThreadEnvMode,
@@ -44,18 +45,22 @@ describe("resolveProjectSettings", () => {
       ...defaults,
       providerPolicies: { [instanceId]: { enabledForAuto: false, priority: 4 } },
     };
-    const project = { ...defaults, delegation: { ...defaults.delegation, maxDepth: 1 } };
     const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       autoOrchestration: global,
-      projectSettingsOverrides: { [projectId]: { autoOrchestration: project } },
+      projectSettingsOverrides: {
+        [projectId]: { autoOrchestration: { delegation: { maxDepth: 1 } } },
+      },
     });
     expect(defaults.defaultExecutionMode).toBe("manual");
-    expect(resolveProjectSettings(settings, projectId).settings.autoOrchestration).toEqual(project);
+    expect(resolveProjectSettings(settings, projectId).settings.autoOrchestration).toEqual({
+      ...global,
+      delegation: { ...defaults.delegation, maxDepth: 1 },
+    });
     expect(resolveProjectSettings(settings, otherProjectId).settings.autoOrchestration).toEqual(
       global,
     );
     const reset = applyServerSettingsPatch(settings, {
-      autoOrchestration: defaults,
+      autoOrchestration: { providerPolicies: { [instanceId]: null } },
       projectSettingsOverrides: { [projectId]: null },
     });
     expect(resolveProjectSettings(reset, projectId).settings.autoOrchestration).toEqual(defaults);
@@ -482,4 +487,32 @@ it("keeps project speech vocabulary on its originating project and clears it to 
     projectSettingsOverrides: { [projectId]: cleared },
   });
   expect(resolveProjectSettings(restored, projectId).settings.speechProjectCustomWords).toEqual([]);
+});
+
+it("merges sparse project autoOrchestration overrides and inherits un-overridden environment changes", () => {
+  const withProjectOverride = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    projectSettingsOverrides: {
+      [projectId]: {
+        autoOrchestration: {
+          defaultExecutionMode: "auto",
+          delegation: { maxConcurrentTasks: 5 },
+        },
+      },
+    },
+  });
+  const afterEnvUpdate = applyServerSettingsPatch(withProjectOverride, {
+    autoOrchestration: {
+      maxReviewRounds: 1,
+      fallbackOnRuntimeFailure: false,
+      delegation: { maxDepth: 4 },
+    },
+  });
+  const resolved = resolveProjectSettings(afterEnvUpdate, projectId);
+  expect(resolved.sources.autoOrchestration).toBe("project");
+  expect(resolved.settings.autoOrchestration.defaultExecutionMode).toBe("auto");
+  expect(resolved.settings.autoOrchestration.maxReviewRounds).toBe(1);
+  expect(resolved.settings.autoOrchestration.fallbackOnRuntimeFailure).toBe(false);
+  expect(resolved.settings.autoOrchestration.delegation.maxConcurrentTasks).toBe(5);
+  expect(resolved.settings.autoOrchestration.delegation.maxDepth).toBe(4);
+  expect(autoRoutingSettingsForProject(afterEnvUpdate, projectId)?.maxReviewRounds).toBe(1);
 });

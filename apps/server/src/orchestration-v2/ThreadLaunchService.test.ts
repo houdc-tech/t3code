@@ -97,6 +97,12 @@ import * as ThreadTitleRegeneration from "./ThreadTitleRegenerationService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as AcpRegistrySessions from "../provider/AcpRegistrySessions.ts";
+import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
+import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 const projectId = ProjectId.make("project:launch-test");
 const otherProjectId = ProjectId.make("project:launch-other");
@@ -306,7 +312,7 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
-        ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+        ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
         NodeServices.layer,
         IdAllocator.layer,
         options.getLaunchSettings === undefined
@@ -1466,6 +1472,49 @@ it.effect("runs a Scratch scheduled task saved with a worktree in its own folder
   }).pipe(Effect.provide(harness.layer));
 });
 
+it.effect.each([
+  {
+    name: "an existing worktree",
+    workspace: { type: "existing_worktree", worktreePath: "/wt/task" },
+    expected: "task-branch",
+  },
+  {
+    name: "a worktree whose branch lookup fails",
+    workspace: { type: "existing_worktree", worktreePath: "/wt/broken" },
+    expected: null,
+  },
+] as const)("a launch in $name that names no branch records branch $expected", (testCase) => {
+  const harness = makeHarness({
+    git: {
+      currentBranch: (cwd) =>
+        testCase.expected === null
+          ? Effect.fail(
+              new GitCommandError({
+                operation: "GitWorkflowService.currentBranch",
+                command: "git symbolic-ref",
+                cwd,
+                detail: "Failed to read the checked-out branch.",
+              }),
+            )
+          : Effect.succeed(cwd === "/wt/task" ? "task-branch" : null),
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const launched = yield* launches.launch(
+      launchInput({
+        command: "command:launch:checkout-branch",
+        thread: "thread:launch:checkout-branch",
+        message: "Adopt the task",
+        workspace: testCase.workspace,
+      }),
+    );
+    const projection = yield* preparationSettled(launched.threadId);
+    assert.equal(projection.runs[0]?.status, "starting");
+    assert.equal(projection.thread.branch, testCase.expected);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect.each(["stable", "upstream/release"])(
   "launches from %s with the fetched commit and remote PR base",
   (baseRef) =>
@@ -1919,8 +1968,8 @@ it.effect("does not release a prepared run after the project disables its provid
   });
 });
 
-it.effect.each(["fails", "is interrupted"] as const)(
-  "holds a message queued during setup when the workspace preparation %s",
+it.effect.each(["fails", "is interrupted", "is stopped again during retry"] as const)(
+  "holds the queue until retry when workspace preparation %s",
   (ending) =>
     Effect.gen(function* () {
       const fetchEntered = yield* Deferred.make<void>();
@@ -1991,15 +2040,50 @@ it.effect.each(["fails", "is interrupted"] as const)(
         assert.equal(projection.runs.at(-1)?.status, "queued");
         assert.equal(projection.thread.worktreePath, null);
 
-        if (ending === "fails") {
-          yield* launches.retryPreparation({
-            commandId: CommandId.make("command:launch:queued-setup-retry"),
+        const firstRunId = launched.projection.runs[0]!.id;
+        if (ending === "is stopped again during retry") {
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const releaseCleanup = yield* tracker.holdWorkspace(launched.threadId);
+          const retry = yield* launches
+            .retryPreparation({
+              commandId: CommandId.make("command:launch:queued-setup-stopped-retry"),
+              threadId: launched.threadId,
+              runId: firstRunId,
+            })
+            .pipe(Effect.flip, Effect.forkScoped({ startImmediately: true }));
+          yield* threads.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("command:launch:queued-setup-second-stop"),
             threadId: launched.threadId,
-            runId: launched.projection.runs[0]!.id,
           });
-          const retried = yield* threads.getThreadProjection(launched.threadId);
-          assert.equal(retried.runs.at(-1)?.queueHeld, false);
+          const rejected = yield* Fiber.join(retry);
+          yield* releaseCleanup;
+          assert.include(String(rejected.cause), "Workspace preparation retry was stopped");
+          const stopped = yield* threads.getThreadProjection(launched.threadId);
+          assert.equal(stopped.runs[0]?.status, "interrupted");
+          assert.isTrue(stopped.runs.at(-1)?.queueHeld);
         }
+        yield* launches.retryPreparation({
+          commandId: CommandId.make("command:launch:queued-setup-retry"),
+          threadId: launched.threadId,
+          runId: firstRunId,
+        });
+        yield* threads.streamStoredEventsFrom({ threadId: launched.threadId }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.commandId === "command:launch:queued-setup-retry:release" &&
+              stored.event.type === "run.updated" &&
+              stored.event.payload.id === firstRunId &&
+              stored.event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+        const retried = yield* threads.getThreadProjection(launched.threadId);
+        assert.isNotNull(retried.thread.worktreePath);
+        assert.equal(retried.runs[0]?.id, firstRunId);
+        assert.equal(retried.runs.at(-1)?.queueHeld, false);
+        const shell = yield* threads.getShellSnapshot({ threadIds: [launched.threadId] });
+        assert.isFalse(shell.threads[0]?.latestRunStopRequested);
       }).pipe(Effect.provide(harness.layer));
     }),
 );
@@ -2780,7 +2864,6 @@ it.effect.each(["complete", "repair", "stop", "restart"] as const)(
       );
       const dependencies = Layer.mergeAll(
         ProjectionStore.layer,
-        NodeCrypto.layer,
         Layer.mock(GitVcsDriver.GitVcsDriver)({
           resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
         }),
@@ -2798,7 +2881,10 @@ it.effect.each(["complete", "repair", "stop", "restart"] as const)(
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-graph-test-" }).pipe(
           Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
         ),
-      ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+      ).pipe(
+        Layer.provideMerge(NodeCrypto.layer),
+        Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
+      );
       const router = AutoRouter.AutoRouter.of({
         select: (input) =>
           Effect.succeed({
@@ -3056,6 +3142,110 @@ it.effect("persists the chosen model and Auto decision on the launch's first run
   }).pipe(Effect.provide(Layer.merge(harness.layer, layerFiles)));
 });
 
+it.effect("imports a native ACP session again after its T3 thread is deleted", () => {
+  const instanceId = ProviderInstanceId.make("acpRegistry");
+  const driver = ProviderDriverKind.make("acpRegistry");
+  const harness = makeHarness({
+    adapters: [{ ...adapter, instanceId, driver }],
+    serverSettings: { providerInstances: { [instanceId]: { driver, enabled: true } } },
+  });
+  const instance = {
+    driverKind: driver,
+    snapshot: { getSnapshot: Effect.succeed({ nativeSessions: { canLoad: true } }) },
+    acpSessionManagement: {},
+  } as unknown as ProviderInstance;
+  const importLayer = AcpRegistrySessions.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        harness.layer,
+        NodeCrypto.layer,
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          getInstance: () => Effect.succeed(instance),
+        }),
+        Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({
+          withSessionMutation: (effect) => effect,
+        }),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+          enqueueCommand: (effect) => effect,
+        }),
+        Layer.mock(AgentSessionImporter.AgentSessionImporter)({
+          importNativeHistory: () => Effect.succeed(1),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    const sessions = yield* AcpRegistrySessions.AcpRegistrySessions;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const input = { projectId, instanceId, sessionId: "native-session-kept-after-delete" };
+    const first = yield* sessions.importSession(input);
+    yield* threads.dispatch({
+      type: "thread.delete",
+      commandId: CommandId.make("command:delete-imported-session"),
+      threadId: first.threadId,
+    });
+    assert.isNull(yield* threads.getThreadShell(first.threadId));
+    assert.isNull(yield* sessions.findOwner({ driver, instanceId, sessionId: input.sessionId }));
+
+    const second = yield* sessions.importSession(input).pipe(
+      Effect.match({
+        onFailure: (error) => error.message,
+        onSuccess: (result) => result.imported,
+      }),
+    );
+    assert.strictEqual(second, true);
+  }).pipe(Effect.provide(importLayer));
+});
+
+it.effect("does not report a native ACP session as imported when its history read fails", () => {
+  const instanceId = ProviderInstanceId.make("acpRegistry");
+  const driver = ProviderDriverKind.make("acpRegistry");
+  const harness = makeHarness({
+    adapters: [{ ...adapter, instanceId, driver }],
+    serverSettings: { providerInstances: { [instanceId]: { driver, enabled: true } } },
+  });
+  const instance = {
+    driverKind: driver,
+    snapshot: { getSnapshot: Effect.succeed({ nativeSessions: { canLoad: true } }) },
+    acpSessionManagement: {},
+  } as unknown as ProviderInstance;
+  const importLayer = AcpRegistrySessions.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        harness.layer,
+        NodeCrypto.layer,
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          getInstance: () => Effect.succeed(instance),
+        }),
+        Layer.mock(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator)({
+          withSessionMutation: (effect) => effect,
+        }),
+        Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
+          enqueueCommand: (effect) => effect,
+        }),
+        Layer.mock(AgentSessionImporter.AgentSessionImporter)({
+          importNativeHistory: () =>
+            Effect.fail(new Cause.TimeoutError("History temporarily unavailable")),
+        }),
+      ),
+    ),
+  );
+
+  return Effect.gen(function* () {
+    const sessions = yield* AcpRegistrySessions.AcpRegistrySessions;
+    const reported = yield* sessions
+      .importSession({ projectId, instanceId, sessionId: "native-session-unreadable-history" })
+      .pipe(
+        Effect.match({
+          onFailure: () => "failed",
+          onSuccess: (result) => (result.imported ? "imported" : "not imported"),
+        }),
+      );
+    assert.notStrictEqual(reported, "imported");
+  }).pipe(Effect.provide(importLayer));
+});
+
 it.effect("shared intake preserves durable attachment bytes after a lost launch result", () => {
   const harness = makeHarness();
   const layerFiles = ServerConfig.layerTest(process.cwd(), { prefix: "t3-message-intake-" }).pipe(
@@ -3120,6 +3310,7 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
           ),
         checkWorktreeBase: launches.checkWorktreeBase,
         isNonGitProject: launches.isNonGitProject,
+        resolveClientWorkspaceStrategy: launches.resolveClientWorkspaceStrategy,
         retryPreparation: launches.retryPreparation,
         prepareRun: launches.prepareRun,
       }),
@@ -4413,6 +4604,35 @@ it.effect.each(["origin/master", ":/initial"])(
     }),
 );
 
+it.effect("runs a person's worktree request in a plain folder with nothing to check out", () =>
+  Effect.gen(function* () {
+    const harness = makeHarness({
+      isGitRepository: (cwd) => Effect.succeed(cwd !== project.workspaceRoot),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const worktree = { type: "worktree", baseRef: "HEAD" } as const;
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({ projectId, workspaceStrategy: worktree }),
+        { type: "root" },
+      );
+      // A repository keeps its worktree, and naming repositories still goes through the checks.
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({
+          projectId: otherProjectId,
+          workspaceStrategy: worktree,
+        }),
+        worktree,
+      );
+      const chosen = { ...worktree, repositories: [{ path: "/repo/api" }] };
+      assert.deepEqual(
+        yield* launches.resolveClientWorkspaceStrategy({ projectId, workspaceStrategy: chosen }),
+        chosen,
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 it.effect("leaves uncertain Git detection failures to workspace preparation", () =>
   Effect.gen(function* () {
     const harness = makeHarness({
@@ -4862,7 +5082,6 @@ it.effect("prevents Stop from cancelling a reserved publish and resumes publishi
     const storeLayer = AutoOrchestrationStore.layerDatabase(path.join(directory, "graph.sqlite"));
     const dependencies = Layer.mergeAll(
       ProjectionStore.layer,
-      NodeCrypto.layer,
       storeLayer,
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
@@ -4879,7 +5098,10 @@ it.effect("prevents Stop from cancelling a reserved publish and resumes publishi
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-pub-race-" }).pipe(
         Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       ),
-    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    ).pipe(
+      Layer.provideMerge(NodeCrypto.layer),
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
+    );
     const router = AutoRouter.AutoRouter.of({
       select: (input) =>
         Effect.succeed({
@@ -5089,7 +5311,6 @@ it.effect("reconciles settled root auto graphs and stops lingering children on s
 
     const dependencies = Layer.mergeAll(
       ProjectionStore.layer,
-      NodeCrypto.layer,
       wrappedStoreLayer,
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         resolveCommit: () => Effect.succeed({ commitSha: "c".repeat(40) }),
@@ -5106,7 +5327,10 @@ it.effect("reconciles settled root auto graphs and stops lingering children on s
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-reconcile-cfg-" }).pipe(
         Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       ),
-    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    ).pipe(
+      Layer.provideMerge(NodeCrypto.layer),
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
+    );
     const router = AutoRouter.AutoRouter.of({
       select: (input) =>
         Effect.succeed({
@@ -5264,7 +5488,8 @@ it.effect(
           decision: { taskType: "qa", reason: "current_model" },
         }),
     });
-    const baseDeps = Layer.mergeAll(ProjectionStore.layer, NodeCrypto.layer, layerFiles).pipe(
+    const baseDeps = Layer.mergeAll(ProjectionStore.layer, layerFiles).pipe(
+      Layer.provideMerge(NodeCrypto.layer),
       Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
       Layer.provideMerge(Layer.succeed(AutoRouter.AutoRouter, router)),
     );
@@ -5530,7 +5755,6 @@ it.effect("rejects whitespace-only DAG worker summaries instead of publishing", 
     const published = yield* Ref.make(false);
     const dependencies = Layer.mergeAll(
       ProjectionStore.layer,
-      NodeCrypto.layer,
       AutoOrchestrationStore.layerDatabase(path.join(directory, "graph.sqlite")),
       Layer.mock(GitVcsDriver.GitVcsDriver)({
         resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
@@ -5546,7 +5770,10 @@ it.effect("rejects whitespace-only DAG worker summaries instead of publishing", 
       ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-blank-cfg-" }).pipe(
         Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       ),
-    ).pipe(Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)));
+    ).pipe(
+      Layer.provideMerge(NodeCrypto.layer),
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator)),
+    );
     const router = AutoRouter.AutoRouter.of({
       select: (input) =>
         Effect.succeed({

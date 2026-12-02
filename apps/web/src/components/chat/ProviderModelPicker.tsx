@@ -1,5 +1,6 @@
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  type ExecutionMode,
   type ProviderInstanceId,
   type EnvironmentId,
   type ProviderDriverKind,
@@ -7,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { RegistryContext } from "@effect/atom-react";
 import { T, useGT } from "gt-react";
+import { ShieldCheckIcon, WorkflowIcon } from "lucide-react";
 import {
   createContext,
   memo,
@@ -128,6 +130,15 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
    */
   effortColumn?: ReactNode;
   footer?: ReactNode;
+  executionRouting?:
+    | {
+        readonly mode: ExecutionMode;
+        readonly defaultMode: ExecutionMode;
+        readonly supportsMultiAgent: boolean;
+        readonly onChange: (mode: ExecutionMode) => void;
+        readonly onResetToDefault: () => void;
+      }
+    | undefined;
 }) {
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
@@ -172,16 +183,32 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
       ? undefined
       : selectedInstanceOptions[0]);
-  const triggerTitle = selectedModel
-    ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
-    : props.model === ANTIGRAVITY_DEFAULT_MODEL
-      ? gt("Choose model")
-      : props.model || gt("Choose model");
+  const activeExecutionMode =
+    props.selectedModels === undefined &&
+    props.executionRouting !== undefined &&
+    props.executionRouting.mode !== "manual"
+      ? props.executionRouting.mode
+      : null;
+  const executionModeLabel =
+    activeExecutionMode === "multi-agent"
+      ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+      : activeExecutionMode === "auto"
+        ? gt("Auto", { $context: "automatic model selection" })
+        : null;
+  const triggerTitle =
+    executionModeLabel ??
+    (selectedModel
+      ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
+      : props.model === ANTIGRAVITY_DEFAULT_MODEL
+        ? gt("Choose model")
+        : props.model || gt("Choose model"));
   const withUnavailable = (model: string, isUnavailable: boolean | undefined) =>
     isUnavailable ? gt("{model} (Unavailable)", { model }) : model;
-  const triggerLabel = selectedModel
-    ? withUnavailable(getDisplayModelName(selectedModel), selectedModel.isUnavailable)
-    : triggerTitle;
+  const triggerLabel =
+    executionModeLabel ??
+    (selectedModel
+      ? withUnavailable(getDisplayModelName(selectedModel), selectedModel.isUnavailable)
+      : triggerTitle);
   const showInstanceBadge =
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
 
@@ -297,6 +324,23 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       workspaceCwd={props.workspaceCwd ?? null}
       activeInstanceId={activeInstanceId}
       model={props.model}
+      {...(props.executionRouting
+        ? {
+            executionRouting: {
+              mode: props.executionRouting.mode,
+              defaultMode: props.executionRouting.defaultMode,
+              supportsMultiAgent: props.executionRouting.supportsMultiAgent,
+              onChange: (mode: ExecutionMode) => {
+                props.executionRouting?.onChange(mode);
+                setIsMenuOpen(false);
+              },
+              onResetToDefault: () => {
+                props.executionRouting?.onResetToDefault();
+                setIsMenuOpen(false);
+              },
+            },
+          }
+        : {})}
       {...(props.selectedModels !== undefined ? { selectedModels: props.selectedModels } : {})}
       {...(props.onToggleModel
         ? {
@@ -412,6 +456,26 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 </span>
               ) : null}
             </span>
+          ) : activeExecutionMode !== null && props.triggerLabel === undefined ? (
+            <span data-chat-provider-model-picker-icon className="contents">
+              {activeExecutionMode === "multi-agent" ? (
+                <WorkflowIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "size-4 shrink-0 text-muted-foreground",
+                    props.activeProviderIconClassName,
+                  )}
+                />
+              ) : (
+                <ShieldCheckIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "size-4 shrink-0 text-muted-foreground",
+                    props.activeProviderIconClassName,
+                  )}
+                />
+              )}
+            </span>
           ) : activeEntry && props.triggerLabel === undefined ? (
             // Narrow compacted composers hide the provider icon before truncating the name.
             <span data-chat-provider-model-picker-icon className="contents">
@@ -443,7 +507,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             </SharedTooltipTrigger>
           )}
           {props.triggerSuffix}
-          {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
+          {selectedModel?.isUnavailable &&
+          activeExecutionMode === null &&
+          !selectedEntries &&
+          props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               <T context="badge on a model that cannot be selected">Unavailable</T>
             </Badge>

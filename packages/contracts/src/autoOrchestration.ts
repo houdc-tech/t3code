@@ -173,12 +173,20 @@ export const AutoRoutingPreference = Schema.Literals(["manual", "auto", "multi-a
 export type AutoRoutingPreference = typeof AutoRoutingPreference.Type;
 export const AUTO_MULTI_AGENT_MAX_PROMPT_CHARS = 24_000;
 
+const ANTIGRAVITY_ORCHESTRATOR_MODEL_PATTERN = /(?:^|[-_/])orchestrator(?:$|[-_/])/i;
+
+export function isAntigravityOrchestratorModel(model: string): boolean {
+  return ANTIGRAVITY_ORCHESTRATOR_MODEL_PATTERN.test(model);
+}
+
 export const AutoRoutingDecision = Schema.Struct({
   taskType: AutoOrchestrationTaskType,
   mode: Schema.optionalKey(Schema.Literal("multi-agent")),
+  strategy: Schema.optionalKey(Schema.Literal("lead")),
   classification: Schema.optionalKey(Schema.Literal("model")),
   reason: Schema.Literals([
     "current_model",
+    "lead_model",
     "task_preference",
     "provider_priority",
     "quota_fallback",

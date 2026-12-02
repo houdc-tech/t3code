@@ -399,8 +399,10 @@ export interface ChatComposerProps {
   executionRouting?:
     | {
         readonly mode: import("@t3tools/contracts").ExecutionMode;
+        readonly defaultMode: import("@t3tools/contracts").ExecutionMode;
         readonly supportsMultiAgent: boolean;
         readonly onChange: (mode: import("@t3tools/contracts").ExecutionMode) => void;
+        readonly onResetToDefault: () => void;
       }
     | undefined;
   environmentId: EnvironmentId;

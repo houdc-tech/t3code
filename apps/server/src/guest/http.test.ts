@@ -1,10 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { GUEST_MESSAGE_MAX_LENGTH } from "@t3tools/contracts";
+import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
+  GUEST_MESSAGE_MAX_LENGTH,
+} from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http";
 
-import { readSubmission } from "./http.ts";
+import { readSubmission, wireClientCapabilities } from "./http.ts";
 
 it.effect("keeps a JSON file a guest attaches as a file, not a form field", () =>
   Effect.gen(function* () {
@@ -47,4 +51,28 @@ it.effect("keeps a multi-line form message within the length limit as the guest 
     );
     assert.strictEqual(submission?.fields.text, text);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("parses wire client capabilities on guest stream requests", () =>
+  Effect.gen(function* () {
+    const legacy = yield* wireClientCapabilities.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(new Request("http://localhost/api/guest/stream?share=share-1")),
+      ),
+    );
+    assert.deepEqual(legacy, {});
+
+    const capable = yield* wireClientCapabilities.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(
+          new Request(
+            `http://localhost/api/guest/stream?share=share-1&${CLIENT_CAPABILITIES_QUERY_PARAM}=${AUTO_LEAD_MULTI_AGENT_CAPABILITY}`,
+          ),
+        ),
+      ),
+    );
+    assert.deepEqual(capable, { autoLeadMultiAgent: true });
+  }),
 );

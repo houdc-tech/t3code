@@ -1,10 +1,15 @@
 import type { AgentFeedbackMode } from "@t3tools/contracts";
+import type {
+  ProviderOrchestrationCollaborationMode,
+  ProviderOrchestrationReviewPolicy,
+} from "@t3tools/provider-core/server/ProviderAdapter";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
 import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  t3CollaborationInstructions,
   t3CodeOrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 
@@ -15,6 +20,8 @@ export interface T3CodeToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;
   readonly nativeSubagents?: boolean;
+  readonly collaborationMode?: ProviderOrchestrationCollaborationMode | undefined;
+  readonly reviewPolicy?: ProviderOrchestrationReviewPolicy | undefined;
 }
 
 const normalizeAvailability = (
@@ -45,6 +52,10 @@ export function buildCodexAdditionalContext(
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
   const tools = toolInstructions(availability);
+  const collaboration = t3CollaborationInstructions(
+    availability.collaborationMode,
+    availability.reviewPolicy,
+  );
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
@@ -58,5 +69,8 @@ export function buildCodexAdditionalContext(
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
+    ...(collaboration
+      ? { t3_code_collaboration: { kind: "application" as const, value: collaboration } }
+      : {}),
   };
 }

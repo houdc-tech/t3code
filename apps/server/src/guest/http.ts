@@ -1,4 +1,5 @@
 import {
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   GUEST_ATTACHMENT_ROUTE,
   GUEST_COMMAND_OUTPUT_ROUTE,
   GUEST_HISTORY_ROUTE,
@@ -31,6 +32,7 @@ import { htmlRenderFileName } from "@t3tools/shared/htmlRender";
 
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import { assetFileResponse, downloadContentDisposition } from "../http.ts";
+import { parseWireClientCapabilities } from "../orchestration-v2/WireProjection.ts";
 import type { GuestUpload } from "./guestAttachments.ts";
 import { GuestShareAccessError, GuestShareService } from "./GuestShareService.ts";
 
@@ -90,6 +92,12 @@ const sessionToken = Effect.map(HttpServerRequest.HttpServerRequest, (request) =
 /** The `?item=` a per-item route names. */
 const itemParam = Effect.map(HttpServerRequest.HttpServerRequest, (request) =>
   new URLSearchParams(request.url.split("?", 2)[1] ?? "").get("item"),
+);
+
+export const wireClientCapabilities = Effect.map(HttpServerRequest.HttpServerRequest, (request) =>
+  parseWireClientCapabilities(
+    new URLSearchParams(request.url.split("?", 2)[1] ?? "").get(CLIENT_CAPABILITIES_QUERY_PARAM),
+  ),
 );
 
 // Guest JSON bodies are a name or one message; anyone who can reach the tunnel can post them.
@@ -205,7 +213,8 @@ const streamRoute = HttpRouter.add(
   `${GUEST_ROUTE_PREFIX}/stream`,
   Effect.gen(function* () {
     const guestShares = yield* GuestShareService;
-    return yield* guestShares.stream(yield* sessionToken).pipe(
+    const wireClient = yield* wireClientCapabilities;
+    return yield* guestShares.stream(yield* sessionToken, wireClient).pipe(
       Effect.map((events) => eventStreamResponse(events, encodeStreamEvent)),
       Effect.catchTags({ GuestShareAccessError: errorResponse }),
     );

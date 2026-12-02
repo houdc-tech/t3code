@@ -1,6 +1,10 @@
 import * as NodeAssert from "node:assert/strict";
 
-import { T3_CODE_DEVICE_TOOL_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS,
+  T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
+  T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { describe, it } from "vite-plus/test";
 
 import {
@@ -64,6 +68,26 @@ describe("Codex orchestration context", () => {
     NodeAssert.ok(!orchestration.includes("Prefer native"));
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
     NodeAssert.ok(!orchestration.includes("acp-mcp-call"));
+  });
+
+  it("includes collaboration context only when a collaboration mode is set", () => {
+    const plain = buildCodexAdditionalContext({ model: "gpt-6.1-sol" });
+    NodeAssert.equal(plain.t3_code_collaboration, undefined);
+
+    for (const [mode, expected] of [
+      ["cross-provider", T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS],
+      ["multi-agent", T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS],
+    ] as const) {
+      const context = buildCodexAdditionalContext(
+        { model: "gpt-6.1-sol" },
+        { browser: true, device: false, collaborationMode: mode },
+      );
+      NodeAssert.equal(context.t3_code_collaboration?.value, expected);
+      NodeAssert.ok(
+        Buffer.byteLength(context.t3_code_collaboration!.value, "utf8") <=
+          CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+      );
+    }
   });
 });
 

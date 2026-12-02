@@ -2,13 +2,16 @@ import { CommandId, MessageId, type OrchestrationV2Run } from "@t3tools/contract
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { readRoutingPrompt } from "../orchestration-v2/ThreadMessageIntake.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as AutoRouter from "./AutoRouter.ts";
 import {
@@ -30,6 +33,8 @@ export const layer = Layer.effectDiscard(
     const threads = yield* ThreadManagement.ThreadManagementService;
     const router = yield* AutoRouter.AutoRouter;
     const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
 
     const retry = Effect.fn("AutoStartupFallback.retry")(function* (run: OrchestrationV2Run) {
       if (!canAttemptAutoFallback(run)) return;
@@ -50,8 +55,7 @@ export const layer = Layer.effectDiscard(
         thread.settledOverride === "settled" ||
         original === undefined ||
         original.role !== "user" ||
-        original.attachments.length !== 0 ||
-        original.context !== undefined ||
+        original.delegatedCompletion !== undefined ||
         original.text.trimStart().startsWith("/")
       )
         return;
@@ -75,11 +79,55 @@ export const layer = Layer.effectDiscard(
         }
       }
 
+      const fallbackAttachmentMetadata =
+        original.attachments.length > 0
+          ? [
+              `Attachments: ${original.attachments.map((attachment) => `${attachment.name} (${attachment.sizeBytes} bytes)`).join(", ")}`,
+            ]
+          : [];
+      const routingPrompt =
+        original.attachments.length === 0
+          ? {
+              localRoutingText: original.text,
+              classifierText: original.text,
+              extraInputChars: 0,
+            }
+          : Option.isSome(fileSystemOption) && Option.isSome(serverConfigOption)
+            ? yield* readRoutingPrompt({
+                text: original.text,
+                attachments: original.attachments,
+              }).pipe(
+                Effect.provideService(FileSystem.FileSystem, fileSystemOption.value),
+                Effect.provideService(ServerConfig.ServerConfig, serverConfigOption.value),
+              )
+            : {
+                localRoutingText: [original.text, ...fallbackAttachmentMetadata]
+                  .filter((section) => section.trim().length > 0)
+                  .join("\n\n"),
+                classifierText: [original.text, ...fallbackAttachmentMetadata]
+                  .filter((section) => section.trim().length > 0)
+                  .join("\n\n"),
+                extraInputChars: original.attachments.reduce(
+                  (sum, attachment) =>
+                    attachment.type === "file" &&
+                    (("source" in attachment && attachment.source?._tag === "pasted-text") ||
+                      attachment.mimeType.startsWith("text/") ||
+                      attachment.mimeType === "application/json")
+                      ? sum + attachment.sizeBytes
+                      : sum,
+                  0,
+                ),
+              };
+      const isLeadMultiAgent =
+        run.autoRouting?.mode === "multi-agent" && run.autoRouting.strategy === "lead";
       const fallback = yield* router
         .select({
           projectId: thread.projectId,
-          preference: "auto",
+          preference: isLeadMultiAgent ? "multi-agent" : "auto",
           text: original.text,
+          routingText: routingPrompt.localRoutingText,
+          classifierText: routingPrompt.classifierText,
+          extraInputChars: routingPrompt.extraInputChars,
           baseline: run.modelSelection,
           cwd: thread.worktreePath,
           runtimeMode: thread.runtimeMode,
@@ -96,7 +144,8 @@ export const layer = Layer.effectDiscard(
           threadId: run.threadId,
           messageId: MessageId.make(`message:auto-startup-fallback:${run.id}`),
           text: original.text,
-          attachments: [],
+          ...(original.context === undefined ? {} : { context: original.context }),
+          attachments: original.attachments,
           modelSelection: fallback.modelSelection,
           ...(run.freshContext === true ? { freshContext: true } : {}),
           ...(run.outputSchema === undefined ? {} : { outputSchema: run.outputSchema }),
@@ -110,6 +159,9 @@ export const layer = Layer.effectDiscard(
             expectedRuntimeMode: thread.runtimeMode,
             decision: {
               ...fallback.decision,
+              ...(isLeadMultiAgent
+                ? { mode: "multi-agent" as const, strategy: "lead" as const }
+                : {}),
               reason: startup ? "startup_fallback" : "runtime_fallback",
               previousRunId: run.id,
             },

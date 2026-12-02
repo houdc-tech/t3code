@@ -1515,3 +1515,109 @@ it.effect("keeps a connected guest's images while other shares come and go", () 
     assert.equal((yield* guestShares.media(next.token, shot)).mimeType, "image/png");
   }).pipe(Effect.scoped, Effect.provide(layerTest)),
 );
+
+it.effect(
+  "downgrades Lead autoRouting for legacy guest viewers and preserves it when capable",
+  () =>
+    Effect.gen(function* () {
+      const { orchestrator, guestShares, credential } = yield* shareThread;
+      const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("lead-guest-msg"),
+        threadId,
+        messageId: MessageId.make("message:lead-guest"),
+        text: "Implement this",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const { runs } = (yield* orchestrator.getThreadSnapshotWindow(threadId, { rowLimit: 10 }))
+        .projection;
+      const existingRun = runs[0]!;
+      const leadDecision = {
+        taskType: "code_edit" as const,
+        mode: "multi-agent" as const,
+        strategy: "lead" as const,
+        reason: "lead_model" as const,
+      };
+      const eventSink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:lead-snapshot-run"),
+            type: "run.updated",
+            threadId,
+            runId: existingRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...existingRun, autoRouting: leadDecision },
+          },
+        ],
+      });
+
+      const legacyStream = yield* guestShares.stream(session);
+      const capableStream = yield* guestShares.stream(session, { autoLeadMultiAgent: true });
+
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:lead-live-run"),
+            type: "run.updated",
+            threadId,
+            runId: existingRun.id,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...existingRun, status: "running", autoRouting: leadDecision },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.guest-share.close",
+        commandId: CommandId.make("close-lead-guest-share"),
+        threadId,
+      });
+
+      const collectThreadItems = (stream: Stream.Stream<GuestStreamEvent>) =>
+        Stream.runCollect(stream).pipe(
+          Effect.map((events) =>
+            Array.from(events)
+              .filter(
+                (event): event is Extract<GuestStreamEvent, { readonly type: "thread" }> =>
+                  event.type === "thread",
+              )
+              .map((event) => event.item),
+          ),
+        );
+
+      const legacyItems = yield* collectThreadItems(legacyStream);
+      const legacySnapshot = legacyItems.find((item) => item.kind === "snapshot");
+      const legacyRunUpdated = legacyItems.find(
+        (item) => item.kind === "event" && item.event.type === "run.updated",
+      );
+      assert.deepEqual(legacySnapshot?.projection.runs[0]?.autoRouting, {
+        taskType: "code_edit",
+        reason: "provider_priority",
+      });
+      assert.isDefined(legacyRunUpdated);
+      if (legacyRunUpdated?.kind === "event" && legacyRunUpdated.event.type === "run.updated") {
+        assert.deepEqual(legacyRunUpdated.event.payload.autoRouting, {
+          taskType: "code_edit",
+          reason: "provider_priority",
+        });
+      }
+
+      const capableItems = yield* collectThreadItems(capableStream);
+      const capableSnapshot = capableItems.find((item) => item.kind === "snapshot");
+      const capableRunUpdated = capableItems.find(
+        (item) => item.kind === "event" && item.event.type === "run.updated",
+      );
+      assert.deepEqual(capableSnapshot?.projection.runs[0]?.autoRouting, leadDecision);
+      assert.isDefined(capableRunUpdated);
+      if (capableRunUpdated?.kind === "event" && capableRunUpdated.event.type === "run.updated") {
+        assert.deepEqual(capableRunUpdated.event.payload.autoRouting, leadDecision);
+      }
+    }).pipe(Effect.provide(layerTest)),
+);

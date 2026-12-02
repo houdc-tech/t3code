@@ -148,6 +148,7 @@ export interface ScopedSettingsTarget {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly projectId: ProjectId | null;
+  readonly project?: { readonly trackedFolders?: ReadonlyArray<unknown> | undefined } | null;
   readonly settings: ServerSettings;
   readonly sources: Readonly<Record<ProjectScopedServerSettingKey, ProjectSettingSource>>;
 }
@@ -175,6 +176,7 @@ export function resolveScopedSettingsTargets(
           environmentId: member.environmentId,
           label: environment.label,
           projectId: member.id,
+          project: member,
           settings: resolved.settings,
           sources: resolved.sources,
         },
@@ -188,6 +190,7 @@ export function resolveScopedSettingsTargets(
             environmentId: environment.environmentId,
             label: environment.label,
             projectId: null,
+            project: null,
             settings: environment.serverConfig.settings,
             sources: resolveProjectSettings(environment.serverConfig.settings, null).sources,
           },

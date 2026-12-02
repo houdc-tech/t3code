@@ -78,7 +78,9 @@ class GraphStopped extends Schema.TaggedError<GraphStopped>()("GraphStopped", {
 }) {}
 
 const active = (run: OrchestrationV2Run | undefined): run is OrchestrationV2Run =>
-  run?.status === "starting" && run.autoRouting?.mode === "multi-agent";
+  run?.status === "starting" &&
+  run.autoRouting?.mode === "multi-agent" &&
+  run.autoRouting.strategy !== "lead";
 
 const withoutPendingPublish = (
   snapshot: AutoGraphSnapshot,
@@ -646,7 +648,7 @@ const make = Effect.gen(function* () {
             text: spec.task,
             baseline: run.modelSelection,
             runtimeMode: thread.runtimeMode,
-            cwd: thread.worktreePath,
+            cwd: thread.worktreePath ?? projectRoot,
             workerTaskType: taskTypes[spec.kind],
             ...(effective.allowCrossProviderDelegation
               ? {}

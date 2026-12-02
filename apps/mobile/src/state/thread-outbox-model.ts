@@ -12,6 +12,7 @@ import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EnvironmentId,
+  ExecutionMode,
   IsoDateTime,
   MessageId,
   ModelSelection,
@@ -20,6 +21,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
+  type ExecutionMode as ExecutionModeType,
   type ModelSelection as ModelSelectionType,
   type ProjectId as ProjectIdType,
   type ProviderInteractionMode as ProviderInteractionModeType,
@@ -64,6 +66,7 @@ export const QueuedThreadMessageSchema = Schema.Struct({
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   modelSelection: Schema.optional(ModelSelection),
   executionMode: Schema.optionalKey(AutoRoutingPreference),
+  executionModeDefault: Schema.optionalKey(ExecutionMode),
   dispatchMode: Schema.optional(Schema.Literals(["auto", "queue", "steer", "restart"])),
   compactBeforeSend: Schema.optional(Schema.Boolean),
   freshContext: Schema.optional(Schema.Boolean),
@@ -102,6 +105,7 @@ export interface QueuedThreadMessage {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly modelSelection?: ModelSelectionType;
   readonly executionMode?: AutoRoutingPreference;
+  readonly executionModeDefault?: ExecutionModeType;
   readonly runtimeMode?: RuntimeModeType;
   readonly interactionMode?: ProviderInteractionModeType;
   /** Captured at enqueue because draining may occur long after the tap. */

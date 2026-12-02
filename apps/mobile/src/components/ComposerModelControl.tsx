@@ -1,4 +1,4 @@
-import type { ModelSelection, ProviderDriverKind } from "@t3tools/contracts";
+import type { ExecutionMode, ModelSelection, ProviderDriverKind } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import {
   buildTraitsTriggerDisplay,
@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/model-traits";
 import type { ModelOption } from "../lib/modelOptions";
 import { resolveProviderOptionDescriptors } from "../lib/providerOptions";
+import { SymbolView } from "./ui/AppSymbol";
 import { AppText as Text } from "./ui/AppText";
 import { ComposerInlineControl } from "./ComposerToolbar";
 import { ProviderIcon, ProviderInstanceIcon, providerInstanceNameLabel } from "./ProviderIcon";
@@ -15,6 +16,7 @@ export function ComposerModelControl(props: {
   readonly selection: ModelSelection | null;
   readonly provider: ProviderDriverKind | undefined;
   readonly reportedSelection?: ModelSelection | null | undefined;
+  readonly executionMode?: ExecutionMode | undefined;
   readonly prompt: string;
   readonly surfaceColor: string;
   readonly disabled?: boolean;
@@ -24,6 +26,12 @@ export function ComposerModelControl(props: {
 }) {
   const gt = useGT();
   const m = useMessages();
+  const executionModeLabel =
+    props.executionMode === "multi-agent"
+      ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+      : props.executionMode === "auto"
+        ? gt("Auto", { $context: "automatic model selection" })
+        : null;
   const descriptors = resolveProviderOptionDescriptors({
     capabilities: props.modelOption?.capabilities,
     selections: props.selection?.options,
@@ -54,19 +62,30 @@ export function ComposerModelControl(props: {
   const shortLabel = props.modelOption?.shortName ?? label;
   return (
     <ComposerInlineControl
-      accessibilityLabel={[
-        gt("Model and reasoning settings"),
-        label,
-        badge?.showBadge ? badge.displayName : null,
-        summary,
-      ]
-        .filter(Boolean)
-        .join(", ")}
+      accessibilityLabel={
+        executionModeLabel !== null
+          ? [gt("Model and reasoning settings"), executionModeLabel].join(", ")
+          : [
+              gt("Model and reasoning settings"),
+              label,
+              badge?.showBadge ? badge.displayName : null,
+              summary,
+            ]
+              .filter(Boolean)
+              .join(", ")
+      }
       size={props.size}
       disabled={props.disabled}
       emphasized
       renderIcon={(size) =>
-        badge?.showBadge ? (
+        executionModeLabel !== null ? (
+          <SymbolView
+            name={props.executionMode === "multi-agent" ? "flowchart" : "bolt.circle"}
+            size={size}
+            tintColorClassName="accent-foreground"
+            type="monochrome"
+          />
+        ) : badge?.showBadge ? (
           <ProviderInstanceIcon
             iconUrl={props.modelOption?.providerIconUrl}
             provider={props.modelOption?.providerDriver}
@@ -84,12 +103,12 @@ export function ComposerModelControl(props: {
           />
         )
       }
-      label={providerNameLabel ?? shortLabel}
-      labelEllipsizeMode={providerNameLabel ? "middle" : undefined}
+      label={executionModeLabel ?? providerNameLabel ?? shortLabel}
+      labelEllipsizeMode={executionModeLabel === null && providerNameLabel ? "middle" : undefined}
       iconOnly={props.iconOnly}
-      suffixWidth={providerNameLabel ? 96 : undefined}
+      suffixWidth={executionModeLabel === null && providerNameLabel ? 96 : undefined}
       suffix={
-        providerNameLabel ? (
+        executionModeLabel !== null ? undefined : providerNameLabel ? (
           <Text
             className={
               props.size === "large"

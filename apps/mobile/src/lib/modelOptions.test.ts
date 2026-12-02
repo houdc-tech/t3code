@@ -14,6 +14,7 @@ import {
   buildModelOptions,
   describeUnavailableModelSelection,
   groupByProvider,
+  hasAutoRoutableProvider,
   isModelSelectionUnavailable,
   resolveDefaultableModelSelection,
   resolveNewTaskModelSelection,
@@ -919,6 +920,296 @@ describe("synchronized mobile model visibility", () => {
         title: "Provider not allowed",
         detail: "Example Corp's policy does not allow the Claude provider. Choose another model.",
       });
+    });
+  });
+
+  describe("auto-routing availability bypass", () => {
+    const projectId = ProjectId.make("project-1");
+    const disabledSelection: ModelSelection = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-sonnet-5",
+    };
+
+    const makeAutoConfig = (options: {
+      readonly leadMultiAgentRouting?: boolean;
+      readonly codexSupportsMcp?: boolean;
+      readonly codexEnabled?: boolean;
+    }) =>
+      ({
+        environment: {
+          capabilities: {
+            autoRouting: true,
+            multiAgentRouting: true,
+            ...(options.leadMultiAgentRouting === undefined
+              ? {}
+              : { leadMultiAgentRouting: options.leadMultiAgentRouting }),
+          },
+        },
+        providers: [
+          {
+            instanceId: "claudeAgent",
+            driver: "claudeAgent",
+            enabled: true,
+            installed: true,
+            status: "ready",
+            auth: { status: "authenticated" },
+            models: [
+              { slug: "claude-sonnet-5", name: "Sonnet", isCustom: false, capabilities: null },
+            ],
+          },
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: options.codexEnabled ?? true,
+            installed: true,
+            status: options.codexEnabled === false ? "disabled" : "ready",
+            auth: { status: "authenticated" },
+            ...(options.codexSupportsMcp === undefined
+              ? {}
+              : { supportsMcpTools: options.codexSupportsMcp }),
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+          },
+        ],
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            claudeAgent: { driver: "claudeAgent", enabled: true },
+            codex: { driver: "codex", enabled: options.codexEnabled ?? true },
+          },
+          autoOrchestration: {
+            ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+            enabled: true,
+            defaultExecutionMode: "auto",
+          },
+          projectSettingsOverrides: {
+            [projectId]: {
+              providerInstances: {
+                claudeAgent: { enabled: false },
+              },
+            },
+          },
+        },
+      }) as unknown as ServerConfig;
+
+    it("unblocks Auto and Multi-Agent when the saved provider is disabled and another eligible provider exists", () => {
+      const config = makeAutoConfig({ leadMultiAgentRouting: true, codexSupportsMcp: true });
+      expect(isModelSelectionUnavailable(config, disabledSelection, projectId)).toBe(true);
+      expect(
+        isModelSelectionUnavailable(config, disabledSelection, projectId, {
+          executionMode: "manual",
+          allowAutoRouting: true,
+        }),
+      ).toBe(true);
+      expect(hasAutoRoutableProvider(config, projectId, "auto")).toBe(true);
+      expect(
+        isModelSelectionUnavailable(config, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+        }),
+      ).toBe(false);
+      expect(
+        isModelSelectionUnavailable(config, disabledSelection, projectId, {
+          executionMode: "multi-agent",
+          allowAutoRouting: true,
+        }),
+      ).toBe(false);
+      expect(
+        isModelSelectionUnavailable(config, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: false,
+        }),
+      ).toBe(true);
+    });
+
+    it("keeps sends blocked when no eligible replacement provider satisfies the mode", () => {
+      const nonMcpLeadConfig = makeAutoConfig({
+        leadMultiAgentRouting: true,
+        codexSupportsMcp: false,
+      });
+      expect(
+        isModelSelectionUnavailable(nonMcpLeadConfig, disabledSelection, projectId, {
+          executionMode: "multi-agent",
+          allowAutoRouting: true,
+        }),
+      ).toBe(true);
+      expect(
+        isModelSelectionUnavailable(nonMcpLeadConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+        }),
+      ).toBe(false);
+
+      const noFallbackConfig = makeAutoConfig({ codexEnabled: false });
+      expect(hasAutoRoutableProvider(noFallbackConfig, projectId, "auto")).toBe(false);
+      expect(
+        isModelSelectionUnavailable(noFallbackConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+        }),
+      ).toBe(true);
+    });
+
+    it("keeps Auto and Multi-Agent blocked when replacements lack runnable models or runtime modes", () => {
+      const baseAutoConfig = makeAutoConfig({});
+      const hiddenOnlyConfig = {
+        ...baseAutoConfig,
+        settings: {
+          ...baseAutoConfig.settings,
+          providerModelPreferences: {
+            codex: { hiddenModels: ["gpt-5.4"], customModels: [] },
+          },
+        },
+      } as unknown as ServerConfig;
+      expect(hasAutoRoutableProvider(hiddenOnlyConfig, projectId, "auto")).toBe(false);
+      expect(
+        isModelSelectionUnavailable(hiddenOnlyConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+        }),
+      ).toBe(true);
+
+      const legacyOnlyConfig = {
+        ...baseAutoConfig,
+        providers: baseAutoConfig.providers.map((provider) =>
+          provider.instanceId === "codex"
+            ? {
+                ...provider,
+                models: [
+                  {
+                    slug: "gpt-4",
+                    name: "GPT-4",
+                    isCustom: false,
+                    isLegacy: true,
+                    capabilities: null,
+                  },
+                ],
+              }
+            : provider,
+        ),
+      } as unknown as ServerConfig;
+      expect(hasAutoRoutableProvider(legacyOnlyConfig, projectId, "auto")).toBe(false);
+      expect(
+        isModelSelectionUnavailable(legacyOnlyConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+        }),
+      ).toBe(true);
+
+      const unavailableSubProviderConfig = {
+        ...baseAutoConfig,
+        providers: baseAutoConfig.providers.map((provider) =>
+          provider.instanceId === "codex"
+            ? {
+                ...provider,
+                subProviders: [{ name: "openai", unavailableReason: "auth_required" } as never],
+                models: [
+                  {
+                    slug: "gpt-5.4",
+                    name: "GPT-5.4",
+                    isCustom: false,
+                    subProvider: "openai",
+                    capabilities: null,
+                  },
+                ],
+              }
+            : provider,
+        ),
+      } as unknown as ServerConfig;
+      expect(hasAutoRoutableProvider(unavailableSubProviderConfig, projectId, "auto")).toBe(false);
+
+      const fullAccessOnlyConfig = {
+        ...baseAutoConfig,
+        providers: baseAutoConfig.providers.map((provider) =>
+          provider.instanceId === "codex"
+            ? { ...provider, supportedRuntimeModes: ["full-access"] }
+            : provider,
+        ),
+      } as unknown as ServerConfig;
+      expect(
+        hasAutoRoutableProvider(fullAccessOnlyConfig, projectId, "auto", {
+          runtimeMode: "approval-required",
+        }),
+      ).toBe(false);
+      expect(
+        isModelSelectionUnavailable(fullAccessOnlyConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+          runtimeMode: "approval-required",
+        }),
+      ).toBe(true);
+      expect(
+        isModelSelectionUnavailable(fullAccessOnlyConfig, disabledSelection, projectId, {
+          executionMode: "auto",
+          allowAutoRouting: true,
+          runtimeMode: "full-access",
+        }),
+      ).toBe(false);
+
+      const emptyTaskTypesConfig = {
+        ...baseAutoConfig,
+        settings: {
+          ...baseAutoConfig.settings,
+          autoOrchestration: {
+            ...baseAutoConfig.settings.autoOrchestration,
+            providerPolicies: { codex: { allowedTaskTypes: [] } },
+          },
+        },
+      } as unknown as ServerConfig;
+      expect(hasAutoRoutableProvider(emptyTaskTypesConfig, projectId, "auto")).toBe(false);
+
+      const cwdSnapshotHiddenConfig = {
+        ...baseAutoConfig,
+        providers: baseAutoConfig.providers.map((provider) =>
+          provider.instanceId === "codex"
+            ? {
+                ...provider,
+                workspaceSnapshots: [
+                  {
+                    cwd: "/repo/app",
+                    models: [
+                      { slug: "snap-only", name: "Snap", isCustom: false, capabilities: null },
+                    ],
+                  } as never,
+                ],
+              }
+            : provider,
+        ),
+        settings: {
+          ...baseAutoConfig.settings,
+          providerModelPreferences: {
+            codex: { hiddenModels: ["snap-only"], customModels: [] },
+          },
+        },
+      } as unknown as ServerConfig;
+      expect(
+        hasAutoRoutableProvider(cwdSnapshotHiddenConfig, projectId, "auto", {
+          cwd: "/repo/app",
+        }),
+      ).toBe(false);
+      expect(
+        hasAutoRoutableProvider(cwdSnapshotHiddenConfig, projectId, "auto", {
+          cwd: "/repo/other",
+        }),
+      ).toBe(true);
+
+      const customModelConfig = {
+        ...baseAutoConfig,
+        providers: baseAutoConfig.providers.map((provider) =>
+          provider.instanceId === "codex"
+            ? {
+                ...provider,
+                models: [{ slug: "custom-1", name: "Custom", isCustom: true, capabilities: null }],
+              }
+            : provider,
+        ),
+        settings: {
+          ...baseAutoConfig.settings,
+          providerModelPreferences: {
+            codex: { hiddenModels: ["custom-1"], customModels: [] },
+          },
+        },
+      } as unknown as ServerConfig;
+      expect(hasAutoRoutableProvider(customModelConfig, projectId, "auto")).toBe(true);
     });
   });
 });

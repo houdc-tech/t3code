@@ -930,6 +930,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       model: input.modelSelection.model,
       capabilities: {
         ...OpenCode2ProviderCapabilities,
+        tools: {
+          ...OpenCode2ProviderCapabilities.tools,
+          supportsMcpTools: !connection.external,
+        },
         turns: {
           ...OpenCode2ProviderCapabilities.turns,
           supportsNativeGoals: supportsNativeGoals(),
@@ -4701,7 +4705,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           model: turnInput.modelSelection.model,
           runtimePolicy: turnInput.runtimePolicy,
         }),
-        t3OrchestrationSystemPrompt(mcpAvailable, mcpSession?.capabilities?.has("device") === true),
+        t3OrchestrationSystemPrompt(
+          mcpAvailable,
+          mcpSession?.capabilities?.has("device") === true,
+          turnInput.runtimePolicy.orchestrationCollaboration,
+          turnInput.runtimePolicy.orchestrationReviewPolicy,
+        ),
         mcpAvailable
           ? "To wait for a background shell you started (tests, a build), call `t3_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."
           : undefined,
@@ -5874,6 +5883,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed({
         ...OpenCode2ProviderCapabilities,
+        tools: {
+          ...OpenCode2ProviderCapabilities.tools,
+          supportsMcpTools: !server.external,
+        },
         turns: {
           ...OpenCode2ProviderCapabilities.turns,
           ...(nativeGoalSupport === undefined ? {} : { supportsNativeGoals: nativeGoalSupport }),

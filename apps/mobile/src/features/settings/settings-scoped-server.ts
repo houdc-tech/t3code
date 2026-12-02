@@ -23,6 +23,7 @@ import type { SettingsTarget } from "./settings-environment-filter";
 export interface ScopedMobileSettingsTarget {
   readonly environment: SettingsTarget;
   readonly projectId: ProjectId | null;
+  readonly project?: { readonly trackedFolders?: ReadonlyArray<unknown> | undefined } | null;
   readonly settings: ServerSettings;
   readonly sources: ReturnType<typeof resolveProjectSettings>["sources"];
 }
@@ -46,12 +47,19 @@ export function managedSettingReason(
 
 export function resolveMobileSettingsTargets(
   environments: readonly SettingsTarget[],
-  members: readonly { readonly environmentId: EnvironmentId; readonly id: ProjectId }[] | null,
+  members:
+    | readonly {
+        readonly environmentId: EnvironmentId;
+        readonly id: ProjectId;
+        readonly trackedFolders?: ReadonlyArray<unknown> | undefined;
+      }[]
+    | null,
 ): readonly ScopedMobileSettingsTarget[] {
   if (members === null) {
     return environments.map((environment) => ({
       environment,
       projectId: null,
+      project: null,
       ...resolveProjectSettings(environment.serverConfig.settings, null),
     }));
   }
@@ -63,6 +71,7 @@ export function resolveMobileSettingsTargets(
       {
         environment,
         projectId: member.id,
+        project: member,
         ...resolveProjectSettings(environment.serverConfig.settings, member.id),
       },
     ];

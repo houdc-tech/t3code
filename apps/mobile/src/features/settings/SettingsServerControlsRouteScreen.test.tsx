@@ -5,15 +5,18 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const { Children, mocks } = vi.hoisted(() => ({
+const { Children, mocks, providersAtom } = vi.hoisted(() => ({
+  providersAtom: Symbol("providersByEnvironmentAtom"),
   Children: ({ children }: { children?: ReactNode }) => children,
   mocks: {
     branchNaming: { onChange: (_patch: ServerSettingsPatch) => {} },
     updateSettings: vi.fn(),
     alert: vi.fn(),
     targets: [] as ReturnType<typeof environment>[],
+    providersByEnvironment: new Map<string, readonly unknown[]>(),
     readOnly: new Set<string>(),
     projectSelected: false,
+    trackedFolders: undefined as ReadonlyArray<{ name: string; path: string }> | undefined,
   },
 }));
 
@@ -37,7 +40,8 @@ vi.mock("react-native", () => ({
   ),
 }));
 vi.mock("@effect/atom-react", () => ({
-  useAtomValue: () => AsyncResult.success({}),
+  useAtomValue: (atom: unknown) =>
+    atom === providersAtom ? mocks.providersByEnvironment : AsyncResult.success({}),
   useAtomSet: () => () => {},
 }));
 vi.mock("../../state/preferences", () => ({
@@ -63,10 +67,26 @@ vi.mock("../../state/session", () => ({
 vi.mock("../../state/server", () => ({ serverEnvironment: { updateSettings: {} } }));
 vi.mock("../../state/environments", () => ({ useEnvironments: () => ({ environments: [] }) }));
 vi.mock("../../state/presentation", () => ({
-  environmentPresentations: { providersByEnvironmentAtom: new Map() },
+  environmentPresentations: { providersByEnvironmentAtom: providersAtom },
 }));
 vi.mock("../../components/ui/NumberField", () => ({ NumberField: () => null }));
-vi.mock("../../components/ui/ListRow", () => ({ ListRow: () => null }));
+vi.mock("../../components/ui/ListRow", () => ({
+  ListRow: ({
+    label,
+    description,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    description?: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button disabled={disabled} onClick={onPress}>
+      {description ? `${label} · ${description}` : label}
+    </button>
+  ),
+}));
 vi.mock("../../components/ui/ListActionRow", () => ({ ListActionRow: () => null }));
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => mocks.updateSettings,
@@ -101,8 +121,33 @@ vi.mock("./components/SettingsEnvironmentFilterHeader", () => ({
   }),
 }));
 vi.mock("./components/DatabaseStorageNotice", () => ({ DatabaseStorageNotice: () => null }));
-vi.mock("./components/SettingsSection", () => ({ SettingsSection: Children }));
-vi.mock("../../components/ui/ListChoiceRow", () => ({ ListChoiceRow: () => null }));
+vi.mock("./components/SettingsSection", () => ({
+  SettingsSection: ({ children, footer }: { children?: ReactNode; footer?: ReactNode }) => (
+    <>
+      {children}
+      {footer ? <p>{footer}</p> : null}
+    </>
+  ),
+}));
+vi.mock("../../components/ui/ListChoiceRow", () => ({
+  ListChoiceRow: ({
+    label,
+    description,
+    selected,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    description?: string;
+    selected?: boolean;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <button role="radio" aria-checked={selected} disabled={disabled} onClick={onPress}>
+      {description ? `${label} · ${description}` : label}
+    </button>
+  ),
+}));
 vi.mock("./components/SettingsSwitchRow", () => ({
   SettingsSwitchRow: ({
     label,
@@ -140,7 +185,11 @@ vi.mock("./settings-environment-filter", () => ({
         key: "project",
         label: "Project",
         members: mocks.targets.map((target) => ({
-          project: { environmentId: target.environmentId, id: "project" },
+          project: {
+            environmentId: target.environmentId,
+            id: "project",
+            ...(mocks.trackedFolders === undefined ? {} : { trackedFolders: mocks.trackedFolders }),
+          },
         })),
       },
     ],
@@ -180,7 +229,9 @@ beforeEach(() => {
   container = document.createElement("div");
   root = createRoot(container);
   mocks.targets = [environment("local", "Local")];
+  mocks.providersByEnvironment = new Map();
   mocks.projectSelected = false;
+  mocks.trackedFolders = undefined;
   mocks.readOnly = new Set();
   mocks.alert.mockReset();
   mocks.updateSettings.mockReset();
@@ -267,5 +318,614 @@ describe("SettingsServerControlsRouteScreen", () => {
       environmentId: "local",
       input: { patch: { autoOrchestration: { fallbackOnRuntimeFailure: false } } },
     });
+  });
+
+  it("disables Multi-Agent in project-scoped orchestration settings when tracked folders run on a legacy server", () => {
+    mocks.projectSelected = true;
+    mocks.trackedFolders = [{ name: "api", path: "/repo/api" }];
+
+    const legacy = environment("local", "Local");
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    mocks.targets = [legacy];
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const legacyMultiRadio = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    ].find((button) => button.textContent === "Multi-Agent")!;
+    const legacyEscalateSwitch = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="switch"]'),
+    ].find((button) => button.textContent === "Escalate complex requests")!;
+    expect(legacyMultiRadio.disabled).toBe(true);
+    expect(legacyEscalateSwitch.disabled).toBe(true);
+  });
+
+  it("enables Multi-Agent in project-scoped orchestration settings when tracked folders run on a Lead server", () => {
+    mocks.projectSelected = true;
+    mocks.trackedFolders = [{ name: "api", path: "/repo/api" }];
+
+    const lead = environment("local", "Local");
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).leadMultiAgentRouting =
+      true;
+    mocks.targets = [lead];
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const leadMultiRadio = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    ].find((button) => button.textContent === "Multi-Agent")!;
+    const leadEscalateSwitch = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="switch"]'),
+    ].find((button) => button.textContent === "Escalate complex requests")!;
+    expect(leadMultiRadio.disabled).toBe(false);
+    expect(leadEscalateSwitch.disabled).toBe(false);
+  });
+
+  it("uses text-generation planner options on legacy servers in SettingsOrchestrationRouteScreen", () => {
+    const legacy = environment("local", "Local");
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    mocks.targets = [legacy];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "agentOnly",
+            driver: "opencode",
+            displayName: "AgentOnly",
+            enabled: true,
+            supportsTextGeneration: false,
+            models: [{ slug: "agent-model", name: "Agent Model" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const plannerRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === "Multi-Agent planner · Built-in plan",
+    );
+    expect(plannerRow).toBeDefined();
+    act(() => plannerRow!.click());
+
+    const choices = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].map(
+      (button) => button.textContent,
+    );
+    expect(choices).toContain("Built-in plan");
+    expect(choices).toContain("Codex · GPT-5.4");
+    expect(choices).not.toContain("AgentOnly · Agent Model");
+  });
+
+  it("uses all agent options for lead model on Lead servers in SettingsOrchestrationRouteScreen", () => {
+    const lead = environment("local", "Local");
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).leadMultiAgentRouting =
+      true;
+    mocks.targets = [lead];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "agentOnly",
+            driver: "opencode",
+            displayName: "AgentOnly",
+            enabled: true,
+            supportsTextGeneration: false,
+            models: [{ slug: "agent-model", name: "Agent Model" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const leadRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === "Multi-Agent lead model · Automatic (prefer Orchestrator)",
+    );
+    expect(leadRow).toBeDefined();
+    act(() => leadRow!.click());
+
+    const choices = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].map(
+      (button) => button.textContent,
+    );
+    expect(choices).toContain("Automatic (prefer Orchestrator)");
+    expect(choices).toContain("Codex · GPT-5.4");
+    expect(choices).toContain("AgentOnly · Agent Model");
+  });
+
+  it("disables providers without MCP tools in Lead picker and warns if pre-selected on mobile", () => {
+    const lead = environment("local", "Local");
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).leadMultiAgentRouting =
+      true;
+    lead.serverConfig.settings.autoOrchestration = {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      plannerModelSelection: { instanceId: "opencode-ext" as never, model: "ext-model" },
+    };
+    mocks.targets = [lead];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "opencode-ext",
+            driver: "opencode",
+            displayName: "OpenCode External",
+            enabled: true,
+            supportsTextGeneration: false,
+            supportsMcpTools: false,
+            models: [{ slug: "ext-model", name: "External Model" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    expect(container.textContent).toContain(
+      "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
+    );
+
+    const leadRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+      button.textContent?.includes("Multi-Agent lead model · OpenCode External · External Model"),
+    );
+    expect(leadRow).toBeDefined();
+    act(() => leadRow!.click());
+
+    const externalChoice = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    ].find((button) => button.textContent?.includes("OpenCode External · External Model"));
+    expect(externalChoice).toBeDefined();
+    expect(externalChoice!.disabled).toBe(true);
+    expect(externalChoice!.textContent).toContain(
+      "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
+    );
+    act(() => externalChoice!.click());
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+    const codexChoice = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (button) => button.textContent === "Codex · GPT-5.4",
+    );
+    expect(codexChoice?.disabled).toBe(false);
+    act(() => codexChoice!.click());
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+  });
+
+  it("blocks saving a shared Lead model when a second Lead environment reports supportsMcpTools: false", () => {
+    const primary = environment("local", "Local");
+    (primary.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (primary.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (
+      primary.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+
+    const remote = environment("remote", "Remote");
+    (remote.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (remote.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (
+      remote.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+    remote.serverConfig.settings.autoOrchestration = {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      plannerModelSelection: { instanceId: "opencode" as never, model: "opencode/ext" },
+    };
+
+    mocks.targets = [primary, remote];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "opencode",
+            driver: "opencode",
+            displayName: "OpenCode",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "opencode/ext", name: "OpenCode Model" }],
+          },
+        ],
+      ],
+      [
+        "remote",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "opencode",
+            driver: "opencode",
+            displayName: "OpenCode",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: false,
+            models: [{ slug: "opencode/ext", name: "OpenCode Model" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    expect(container.textContent).toContain(
+      "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
+    );
+
+    const leadRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+      button.textContent?.includes("Multi-Agent lead model · Automatic (prefer Orchestrator)"),
+    );
+    expect(leadRow).toBeDefined();
+    act(() => leadRow!.click());
+
+    const openCodeChoice = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    ].find((button) => button.textContent?.includes("OpenCode · OpenCode Model"));
+    expect(openCodeChoice).toBeDefined();
+    expect(openCodeChoice!.disabled).toBe(true);
+    expect(openCodeChoice!.textContent).toContain(
+      "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
+    );
+    act(() => openCodeChoice!.click());
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+    const codexChoice = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (button) => button.textContent === "Codex · GPT-5.4",
+    );
+    expect(codexChoice?.disabled).toBe(false);
+    act(() => codexChoice!.click());
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "remote",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+  });
+
+  it("keeps the MCP Lead guard active when mixed Lead and legacy environments are selected", () => {
+    const legacy = environment("local", "Local");
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (legacy.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+
+    const lead = environment("remote", "Remote");
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting = true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).multiAgentRouting =
+      true;
+    (lead.serverConfig.environment.capabilities as Record<string, unknown>).leadMultiAgentRouting =
+      true;
+    lead.serverConfig.settings.autoOrchestration = {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      plannerModelSelection: { instanceId: "opencode" as never, model: "opencode/ext" },
+    };
+
+    mocks.targets = [legacy, lead];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "opencode",
+            driver: "opencode",
+            displayName: "OpenCode",
+            enabled: true,
+            supportsTextGeneration: true,
+            models: [{ slug: "opencode/ext", name: "OpenCode Model" }],
+          },
+        ],
+      ],
+      [
+        "remote",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+          {
+            instanceId: "opencode",
+            driver: "opencode",
+            displayName: "OpenCode",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: false,
+            models: [{ slug: "opencode/ext", name: "OpenCode Model" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    expect(container.textContent).toContain(
+      "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
+    );
+
+    const plannerRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+      button.textContent?.includes("Multi-Agent planner · Built-in plan"),
+    );
+    expect(plannerRow).toBeDefined();
+    act(() => plannerRow!.click());
+
+    const openCodeChoice = [
+      ...container.querySelectorAll<HTMLButtonElement>('[role="radio"]'),
+    ].find((button) => button.textContent?.includes("OpenCode · OpenCode Model"));
+    expect(openCodeChoice).toBeDefined();
+    expect(openCodeChoice!.disabled).toBe(true);
+    expect(openCodeChoice!.textContent).toContain(
+      "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
+    );
+    act(() => openCodeChoice!.click());
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+    const codexChoice = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (button) => button.textContent === "Codex · GPT-5.4",
+    );
+    expect(codexChoice?.disabled).toBe(false);
+    act(() => codexChoice!.click());
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "remote",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+  });
+
+  it("blocks saving a Lead model missing on a second Lead environment sharing the same provider ID", () => {
+    const primaryLead = environment("local", "Local");
+    (primaryLead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting =
+      true;
+    (
+      primaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).multiAgentRouting = true;
+    (
+      primaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+
+    const secondaryLead = environment("remote", "Remote");
+    (secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting =
+      true;
+    (
+      secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).multiAgentRouting = true;
+    (
+      secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+
+    mocks.targets = [primaryLead, secondaryLead];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [
+              { slug: "model-a", name: "Model A" },
+              { slug: "gpt-5.4", name: "GPT-5.4" },
+            ],
+          },
+        ],
+      ],
+      [
+        "remote",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [
+              { slug: "model-b", name: "Model B" },
+              { slug: "gpt-5.4", name: "GPT-5.4" },
+            ],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    const leadRow = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) =>
+      button.textContent?.includes("Multi-Agent lead model · Automatic (prefer Orchestrator)"),
+    );
+    expect(leadRow).toBeDefined();
+    act(() => leadRow!.click());
+
+    const modelAChoice = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (button) => button.textContent?.includes("Codex · Model A"),
+    );
+    expect(modelAChoice).toBeDefined();
+    expect(modelAChoice!.disabled).toBe(true);
+    expect(modelAChoice!.textContent).toContain(
+      "Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.",
+    );
+    act(() => modelAChoice!.click());
+    expect(mocks.updateSettings).not.toHaveBeenCalled();
+
+    const gptChoice = [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(
+      (button) => button.textContent === "Codex · GPT-5.4",
+    );
+    expect(gptChoice?.disabled).toBe(false);
+    act(() => gptChoice!.click());
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "local",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+    expect(mocks.updateSettings).toHaveBeenCalledWith({
+      environmentId: "remote",
+      input: {
+        patch: {
+          autoOrchestration: {
+            plannerModelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          },
+        },
+      },
+    });
+  });
+
+  it("warns when a saved Lead model is missing from a Lead environment catalog in scope", () => {
+    const savedSelection = { instanceId: "codex" as never, model: "gpt-5.4" };
+    const primaryLead = environment("local", "Local");
+    (primaryLead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting =
+      true;
+    (
+      primaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).multiAgentRouting = true;
+    (
+      primaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+    primaryLead.serverConfig.settings.autoOrchestration = {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      plannerModelSelection: savedSelection,
+    };
+
+    const secondaryLead = environment("remote", "Remote");
+    (secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>).autoRouting =
+      true;
+    (
+      secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).multiAgentRouting = true;
+    (
+      secondaryLead.serverConfig.environment.capabilities as Record<string, unknown>
+    ).leadMultiAgentRouting = true;
+    secondaryLead.serverConfig.settings.autoOrchestration = {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      plannerModelSelection: savedSelection,
+    };
+
+    mocks.targets = [primaryLead, secondaryLead];
+    mocks.providersByEnvironment = new Map([
+      [
+        "local",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            displayName: "Codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "gpt-5.4", name: "GPT-5.4" }],
+          },
+        ],
+      ],
+      [
+        "remote",
+        [
+          {
+            instanceId: "codex",
+            driver: "codex",
+            displayName: "Codex",
+            enabled: true,
+            supportsTextGeneration: true,
+            supportsMcpTools: true,
+            models: [{ slug: "model-b", name: "Model B" }],
+          },
+        ],
+      ],
+    ]);
+
+    act(() => root.render(<SettingsOrchestrationRouteScreen />));
+    expect(container.textContent).toContain(
+      "Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.",
+    );
   });
 });

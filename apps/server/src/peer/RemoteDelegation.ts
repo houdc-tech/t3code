@@ -291,6 +291,28 @@ const make = Effect.gen(function* () {
         });
       }
       const parentNodeId = parentRun.rootNodeId;
+      const delegationUsage = yield* projections
+        .getDelegationUsage(scope.thread.threadId, parentRun.id)
+        .pipe(
+          Effect.mapError(
+            () =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Could not read Auto Orchestration delegation lineage.",
+              }),
+          ),
+        );
+      if (
+        parentRun.autoManagedTask === true ||
+        parentRun.autoRouting !== undefined ||
+        delegationUsage.autoRoot !== null
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "Delegating to a linked environment is not supported inside an Auto Orchestration run because delegation budgets cannot be enforced across environments. Omit target.environmentId to delegate locally.",
+        });
+      }
       const { target } = input;
       // A worktree there would branch from a commit this checkout has and the
       // other may not, so a remote task runs in that project's checkout.

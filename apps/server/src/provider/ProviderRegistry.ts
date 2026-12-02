@@ -458,6 +458,11 @@ const correlateSnapshotWithSource = (
       ),
     );
   }
+  if (snapshot.supportsMcpTools === undefined && source.supportsMcpTools !== undefined) {
+    return source.supportsMcpTools.pipe(
+      Effect.map((supported) => (supported ? snapshot : { ...snapshot, supportsMcpTools: false })),
+    );
+  }
   return Effect.succeed(snapshot);
 };
 
@@ -466,13 +471,28 @@ const snapshotInstanceKey = (provider: ServerProvider): ProviderInstanceId => {
 };
 
 // Rebuilt instances have new PubSubs; capture their fresh closures instead of a closed source.
-const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource => ({
-  instanceId: instance.instanceId,
-  driverKind: instance.driverKind,
-  getSnapshot: instance.snapshot.getSnapshot,
-  refresh: instance.snapshot.refresh,
-  streamChanges: instance.snapshot.streamChanges,
-});
+const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource => {
+  const adapter = instance.orchestrationAdapter as
+    | ProviderInstance["orchestrationAdapter"]
+    | undefined;
+  const supportsMcpTools =
+    adapter?.provisionsMcpOnSessionOpen === true
+      ? Effect.succeed(true)
+      : typeof adapter?.getCapabilities === "function"
+        ? adapter.getCapabilities().pipe(
+            Effect.map((capabilities) => capabilities.tools.supportsMcpTools),
+            Effect.orElseSucceed(() => true),
+          )
+        : undefined;
+  return {
+    instanceId: instance.instanceId,
+    driverKind: instance.driverKind,
+    getSnapshot: instance.snapshot.getSnapshot,
+    refresh: instance.snapshot.refresh,
+    streamChanges: instance.snapshot.streamChanges,
+    ...(supportsMcpTools === undefined ? {} : { supportsMcpTools }),
+  };
+};
 
 export const layer = Layer.effect(
   ProviderRegistry,

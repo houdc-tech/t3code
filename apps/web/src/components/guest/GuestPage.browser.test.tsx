@@ -1,4 +1,6 @@
 import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   EventId,
   GUEST_COMMAND_OUTPUT_ROUTE,
   GUEST_RENDER_ROUTE,
@@ -398,5 +400,37 @@ describe("GuestPage", () => {
       await expectAtEnd();
       await expect.element(screen.getByText("Logout reply")).toBeInTheDocument();
     }
+  });
+
+  it("advertises Lead multi-agent support on the guest EventSource and renders Lead runs", async () => {
+    using _page = visit(`/guest?share=${SHARE_ID}`);
+    using _session = vi
+      .spyOn(window, "fetch")
+      .mockImplementation(async () => new Response(null, { status: 204 }));
+    const sources: Array<EventTarget & { readonly url?: string }> = [];
+    const leadRun: OrchestrationV2Run = {
+      ...run("run-lead", 1, "completed"),
+      autoRouting: {
+        taskType: "code_edit",
+        mode: "multi-agent",
+        strategy: "lead",
+        reason: "lead_model",
+      },
+    };
+    using _stream = vi
+      .spyOn(window, "EventSource")
+      .mockImplementation(
+        fakeEventSource(
+          opening([leadRun], [items[0]!, reply("lead-reply", 1, "Done.", "run-lead")]),
+          sources,
+        ) as never,
+      );
+    await using screen = await render(<GuestPage />);
+
+    await expect.element(screen.getByText("Done.")).toBeVisible();
+    const streamUrl = new URL(sources[0]?.url ?? "", "http://localhost");
+    expect(streamUrl.searchParams.get(CLIENT_CAPABILITIES_QUERY_PARAM)).toBe(
+      AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+    );
   });
 });

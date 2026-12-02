@@ -7,12 +7,14 @@ import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 
 import type {
+  AutoRoutingPreference,
   ModelCapabilities,
   ModelSelection,
   ProjectId,
   RuntimeMode,
   ServerConfig as T3ServerConfig,
 } from "@t3tools/contracts";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 import {
   isManagedDriverAllowed,
   isProviderDriverKind,
@@ -184,11 +186,121 @@ export function serverConfigForCwd<C extends T3ServerConfig | null | undefined>(
   return providers === config.providers ? config : { ...config, providers };
 }
 
+/** Whether Auto or Multi-Agent can route this project to at least one runnable provider. */
+export function hasAutoRoutableProvider(
+  config: T3ServerConfig | null | undefined,
+  projectId: ProjectId | null,
+  executionMode: AutoRoutingPreference | undefined,
+  options?: {
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly cwd?: string | null | undefined;
+    readonly baselineSelection?: ModelSelection | null | undefined;
+  },
+): boolean {
+  if (
+    !config ||
+    config.environment.capabilities.autoRouting !== true ||
+    executionMode === undefined ||
+    executionMode === "manual"
+  ) {
+    return false;
+  }
+  const policy =
+    projectId !== null
+      ? autoRoutingSettingsForProject(config.settings, projectId)
+      : config.settings?.autoOrchestration;
+  if (!policy?.enabled) {
+    return false;
+  }
+  const effectiveMode = executionMode === "inherit" ? policy.defaultExecutionMode : executionMode;
+  if (effectiveMode === "manual") {
+    return false;
+  }
+  if (
+    effectiveMode === "multi-agent" &&
+    config.environment.capabilities.leadMultiAgentRouting !== true &&
+    config.environment.capabilities.multiAgentRouting !== true
+  ) {
+    return false;
+  }
+  return config.providers.some((provider) => {
+    if (
+      !isProviderEnabledForProject(config, provider, projectId) ||
+      isDisabledForProject(config, provider, provider.instanceId, projectId) ||
+      isDriverDisallowed(config, provider.driver) ||
+      !provider.installed ||
+      provider.status === "disabled" ||
+      provider.status === "error" ||
+      provider.auth.status === "unauthenticated" ||
+      provider.availability === "unavailable"
+    ) {
+      return false;
+    }
+    const providerPolicy = policy.providerPolicies[provider.instanceId];
+    if (providerPolicy?.enabledForAuto === false) {
+      return false;
+    }
+    if (
+      providerPolicy?.allowedTaskTypes !== undefined &&
+      providerPolicy.allowedTaskTypes.length === 0
+    ) {
+      return false;
+    }
+    if (
+      options?.runtimeMode !== undefined &&
+      provider.supportedRuntimeModes !== undefined &&
+      provider.supportedRuntimeModes.length > 0 &&
+      !provider.supportedRuntimeModes.includes(options.runtimeMode)
+    ) {
+      return false;
+    }
+    if (
+      effectiveMode === "multi-agent" &&
+      config.environment.capabilities.leadMultiAgentRouting === true &&
+      provider.supportsMcpTools === false
+    ) {
+      return false;
+    }
+    const catalog =
+      (options?.cwd != null
+        ? provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === options.cwd)?.models
+        : undefined) ?? provider.models;
+    const hidden = config.settings?.providerModelPreferences?.[provider.instanceId]?.hiddenModels;
+    return catalog.some((model) => {
+      const isCurrent =
+        options?.baselineSelection != null &&
+        provider.instanceId === options.baselineSelection.instanceId &&
+        model.slug === options.baselineSelection.model;
+      if (model.isLegacy === true && !isCurrent) {
+        return false;
+      }
+      if (!model.isCustom && hidden?.includes(model.slug)) {
+        return false;
+      }
+      if (
+        provider.subProviders?.some(
+          (subProvider) =>
+            subProvider.name === model.subProvider && subProvider.unavailableReason !== undefined,
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+  });
+}
+
 /** Require explicit projectId or null so omissions cannot bypass project provider disablement. */
 export function isModelSelectionUnavailable(
   config: T3ServerConfig | null | undefined,
   selection: ModelSelection | null | undefined,
   projectId: ProjectId | null,
+  options?: {
+    readonly executionMode?: AutoRoutingPreference | undefined;
+    readonly allowAutoRouting?: boolean | undefined;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly cwd?: string | null | undefined;
+  },
 ): boolean {
   if (!config || !selection) {
     return false;
@@ -196,22 +308,31 @@ export function isModelSelectionUnavailable(
   const provider = config.providers.find(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
-  if (isDisabledForProject(config, provider, selection.instanceId, projectId)) {
-    return true;
-  }
   const driver =
     provider?.driver ?? config.settings?.providerInstances[selection.instanceId]?.driver;
-  if (isDriverDisallowed(config, driver)) {
-    return true;
+  const rawUnavailable =
+    isDisabledForProject(config, provider, selection.instanceId, projectId) ||
+    isDriverDisallowed(config, driver) ||
+    (driver === "antigravity" &&
+      (!provider ||
+        !provider.installed ||
+        provider.auth.status === "unauthenticated" ||
+        provider.availability === "unavailable" ||
+        !provider.models.some((model) => model.slug === selection.model)));
+  if (!rawUnavailable) {
+    return false;
   }
-  return (
-    driver === "antigravity" &&
-    (!provider ||
-      !provider.installed ||
-      provider.auth.status === "unauthenticated" ||
-      provider.availability === "unavailable" ||
-      !provider.models.some((model) => model.slug === selection.model))
-  );
+  if (
+    options?.allowAutoRouting === true &&
+    hasAutoRoutableProvider(config, projectId, options.executionMode, {
+      runtimeMode: options.runtimeMode,
+      cwd: options.cwd,
+      baselineSelection: selection,
+    })
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function describeUnavailableModelSelection(

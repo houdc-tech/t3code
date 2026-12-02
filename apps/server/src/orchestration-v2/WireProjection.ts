@@ -1,15 +1,18 @@
-import type {
-  CheckpointId,
-  MessageId,
-  NodeId,
-  OrchestrationV2Checkpoint,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ContextHandoff,
-  OrchestrationV2StoredEvent,
-  OrchestrationV2Subagent,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2ThreadStreamItem,
-  OrchestrationV2TurnItem,
+import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  type AutoRoutingDecision,
+  type CheckpointId,
+  type MessageId,
+  type NodeId,
+  type OrchestrationV2Checkpoint,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2Run,
+  type OrchestrationV2StoredEvent,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
   dedupeSubagentBodies,
@@ -310,8 +313,61 @@ export function projectContextHandoffForWire(
   return { ...projected, summaryText: "" };
 }
 
+export interface WireClientCapabilities {
+  readonly autoLeadMultiAgent?: boolean;
+}
+
+export function parseWireClientCapabilities(
+  raw: string | null | undefined,
+): WireClientCapabilities {
+  if (!raw) return {};
+  const capabilities = raw.split(",");
+  return capabilities.includes(AUTO_LEAD_MULTI_AGENT_CAPABILITY)
+    ? { autoLeadMultiAgent: true }
+    : {};
+}
+
+function downgradeLeadAutoRoutingDecision(autoRouting: AutoRoutingDecision): AutoRoutingDecision {
+  const { strategy: _strategy, mode, reason, ...rest } = autoRouting;
+  return {
+    ...rest,
+    ...(autoRouting.strategy === "lead" || mode === undefined ? {} : { mode }),
+    reason: reason === "lead_model" ? "provider_priority" : reason,
+  };
+}
+
+export function downgradeLeadAutoRoutingRun(run: OrchestrationV2Run): OrchestrationV2Run {
+  if (
+    run.autoRouting === undefined ||
+    (run.autoRouting.strategy !== "lead" && run.autoRouting.reason !== "lead_model")
+  ) {
+    return run;
+  }
+  return {
+    ...run,
+    autoRouting: downgradeLeadAutoRoutingDecision(run.autoRouting),
+  };
+}
+
+function projectRunsForClient(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  capabilities: WireClientCapabilities | undefined,
+): ReadonlyArray<OrchestrationV2Run> {
+  if (capabilities === undefined || capabilities.autoLeadMultiAgent === true) {
+    return runs;
+  }
+  let changed = false;
+  const projected = runs.map((run) => {
+    const next = downgradeLeadAutoRoutingRun(run);
+    if (next !== run) changed = true;
+    return next;
+  });
+  return changed ? projected : runs;
+}
+
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
+  capabilities?: WireClientCapabilities,
 ): OrchestrationV2ThreadProjection {
   const projectedById = new Map<string, OrchestrationV2TurnItem>();
   const project = (item: OrchestrationV2TurnItem) => {
@@ -324,6 +380,7 @@ export function projectThreadProjectionForWire(
   };
   return {
     ...projection,
+    runs: projectRunsForClient(projection.runs, capabilities),
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
     turnItems: projection.turnItems.map(project),
@@ -334,16 +391,35 @@ export function projectThreadProjectionForWire(
   };
 }
 
+function downgradeWireEventForClient(
+  event: OrchestrationV2DomainEvent,
+  capabilities: WireClientCapabilities,
+): OrchestrationV2DomainEvent {
+  if (
+    capabilities.autoLeadMultiAgent !== true &&
+    (event.type === "run.created" || event.type === "run.updated")
+  ) {
+    const payload = downgradeLeadAutoRoutingRun(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
+  return event;
+}
+
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
+  capabilities?: WireClientCapabilities,
 ): OrchestrationV2DomainEvent {
-  return event.type === "turn-item.updated"
-    ? { ...event, payload: projectTurnItemForWire(event.payload) }
-    : event.type === "context-handoff.updated"
-      ? { ...event, payload: projectContextHandoffForWire(event.payload) }
-      : event.type === "checkpoint.captured"
-        ? { ...event, payload: capCheckpointFiles(event.payload) }
-        : event;
+  const projected =
+    event.type === "turn-item.updated"
+      ? { ...event, payload: projectTurnItemForWire(event.payload) }
+      : event.type === "context-handoff.updated"
+        ? { ...event, payload: projectContextHandoffForWire(event.payload) }
+        : event.type === "checkpoint.captured"
+          ? { ...event, payload: capCheckpointFiles(event.payload) }
+          : event;
+  return capabilities === undefined
+    ? projected
+    : downgradeWireEventForClient(projected, capabilities);
 }
 
 // Keyed on the stored event PubSub hands every subscriber, so all of them share one projection
@@ -372,6 +448,24 @@ export function threadStreamEventItem(stored: OrchestrationV2StoredEvent): Threa
   if (cached !== undefined) return cached;
   const item = { kind: "event" as const, sequence: stored.sequence, event: stored.event };
   threadStreamEvents.set(stored, item);
+  return item;
+}
+
+export function projectThreadStreamItemForClient(
+  item: OrchestrationV2ThreadStreamItem,
+  capabilities: WireClientCapabilities,
+): OrchestrationV2ThreadStreamItem {
+  if (capabilities.autoLeadMultiAgent === true) return item;
+  if (item.kind === "snapshot") {
+    const runs = projectRunsForClient(item.projection.runs, capabilities);
+    return runs === item.projection.runs
+      ? item
+      : { ...item, projection: { ...item.projection, runs } };
+  }
+  if (item.kind === "event") {
+    const event = downgradeWireEventForClient(item.event, capabilities);
+    return event === item.event ? item : { ...item, event };
+  }
   return item;
 }
 

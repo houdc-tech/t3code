@@ -39,6 +39,10 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import {
+  T3_CODE_COLLABORATION_OFF_INSTRUCTIONS,
+  T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import {
   cursorMcpServers,
@@ -1318,6 +1322,299 @@ describe("CursorAdapterV2", () => {
         Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
       ),
     ),
+  );
+
+  it.effect(
+    "retracts Lead instructions after restart on a resumed conversation and after compaction",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-collab-retract-",
+        });
+        const sentMessages: Array<string> = [];
+        let nextSummaryCompleted: { readonly failed?: boolean } | undefined;
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-collab-retract-thread");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("cursor-collab-env"),
+          threadId,
+          providerSessionId: "cursor-collab-session",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer synthetic-cursor-token",
+          browserToolsAvailable: true,
+        });
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const manualPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const leadPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+          orchestrationCollaboration: "multi-agent",
+          orchestrationReviewPolicy: { mode: "always", maxReviewRounds: 2 },
+        });
+        let createdAgents = 0;
+        let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
+        const runner: CursorAgentSdk.CursorAgentSdkRunner["Service"] = {
+          assertComplete: Effect.void,
+          open: (openInput) => {
+            const agentId = openInput.agentId ?? `native-cursor-collab-${++createdAgents}`;
+            return Effect.succeed({
+              agentId,
+              listMessages: Effect.succeed([]),
+              close: Effect.void,
+              rewindAfterRun: () => Effect.void,
+              send: (input) =>
+                Effect.sync(() => {
+                  sentMessages.push(
+                    typeof input.message === "string" ? input.message : input.message.text,
+                  );
+                  const runId = `native-cursor-collab-run-${sentMessages.length}`;
+                  const summaryCompleted = nextSummaryCompleted;
+                  nextSummaryCompleted = undefined;
+                  return {
+                    agentId,
+                    runId,
+                    wait: Effect.gen(function* () {
+                      if (summaryCompleted !== undefined) {
+                        yield* input.onDelta!({
+                          type: "summary-completed",
+                          ...summaryCompleted,
+                        }).pipe(Effect.orDie);
+                      }
+                      return {
+                        id: runId,
+                        requestId: `native-collab-req-${sentMessages.length}`,
+                        status: "finished" as const,
+                        model: { id: input.options?.model?.id ?? "composer-2.5" },
+                        durationMs: 1,
+                      };
+                    }),
+                    cancel: Effect.void,
+                  };
+                }),
+            });
+          },
+        };
+
+        const openCursorAdapter = () =>
+          makeCursorAdapterV2({
+            instanceId,
+            environment: { HOME: workspace },
+          }).pipe(
+            Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, runner),
+            Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+          );
+
+        const now = yield* DateTime.now;
+        const firstAdapter = yield* openCursorAdapter();
+        const runtime1 = yield* firstAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-collab-session-1"),
+          modelSelection,
+          runtimePolicy: manualPolicy,
+        });
+        const providerThread = yield* runtime1.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: manualPolicy,
+        });
+        const appThread = {
+          id: threadId,
+          projectId: ProjectId.make("cursor-collab-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Cursor collaboration retraction",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const runTurn = (
+          runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          ordinal: number,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          nativeThreadHasTurns?: boolean,
+        ) =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn({
+              threadId,
+              providerThread,
+              modelSelection,
+              runtimePolicy,
+              ...(nativeThreadHasTurns === undefined ? {} : { nativeThreadHasTurns }),
+              runId: RunId.make(`cursor-collab-run-${ordinal}`),
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId: RunAttemptId.make(`cursor-collab-attempt-${ordinal}`),
+              rootNodeId: NodeId.make(`cursor-collab-root-${ordinal}`),
+              appThread,
+              message: {
+                messageId: MessageId.make(`cursor-collab-msg-${ordinal}`),
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+                text: `Turn ${ordinal}`,
+                attachments: [],
+              },
+            });
+            const events = yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            );
+            const updatedTurn = events.findLast((event) => event.type === "provider_turn.updated");
+            if (updatedTurn?.type === "provider_turn.updated") {
+              lastProviderTurn = updatedTurn.providerTurn;
+            }
+            return sentMessages.at(-1)!;
+          });
+
+        // Fresh turn-1 Manual must not emit a collaboration retraction.
+        const freshManual = yield* runTurn(runtime1, 1, manualPolicy, false);
+        assert.notInclude(freshManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+        // Switch to Lead, then compact via summary-completed, then return to Manual.
+        const leadTurn = yield* runTurn(runtime1, 2, leadPolicy);
+        assert.include(leadTurn, T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS.trim());
+        nextSummaryCompleted = {};
+        const compactingTurn = yield* runTurn(runtime1, 3, leadPolicy);
+        assert.include(compactingTurn, "Turn 3");
+        const postCompactManual = yield* runTurn(runtime1, 4, manualPolicy);
+        assert.include(postCompactManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+        const followUpManual = yield* runTurn(runtime1, 5, manualPolicy);
+        assert.notInclude(followUpManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+        // Simulated process restart: fresh adapter/session on an existing native conversation.
+        const restartedAdapter = yield* openCursorAdapter();
+        const runtime2 = yield* restartedAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-collab-session-2"),
+          modelSelection,
+          runtimePolicy: manualPolicy,
+        });
+        const resumedManual = yield* runTurn(runtime2, 6, manualPolicy, true);
+        assert.include(resumedManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+        const resumedFollowUp = yield* runTurn(runtime2, 7, manualPolicy, true);
+        assert.notInclude(resumedFollowUp, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+        // Switch back to Lead, run a turn, then rewind to provider_turn (existing conversation):
+        // returning to Manual must retract Lead instructions because kept turns may remain.
+        const leadBeforeRewind = yield* runTurn(runtime2, 8, leadPolicy, true);
+        assert.include(leadBeforeRewind, T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS.trim());
+        const keptTurn = lastProviderTurn!;
+        yield* runTurn(runtime2, 9, leadPolicy, true);
+        const rewound = yield* runtime2.rollbackThread({
+          providerThread,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make("cursor-collab-rewind-checkpoint"),
+            appRunOrdinal: 8,
+            providerTurn: keptTurn,
+          },
+          providerThreadTurns: [keptTurn],
+        });
+        assert.strictEqual(
+          rewound.providerThread.nativeThreadRef?.nativeId,
+          providerThread.nativeThreadRef?.nativeId,
+        );
+        const runTurnOn = (
+          runtime: typeof runtime2,
+          ordinal: number,
+          runtimePolicy: typeof manualPolicy,
+          targetProviderThread: typeof providerThread,
+          nativeThreadHasTurns: boolean,
+        ) =>
+          Effect.gen(function* () {
+            yield* runtime.startTurn({
+              threadId,
+              providerThread: targetProviderThread,
+              modelSelection,
+              runtimePolicy,
+              nativeThreadHasTurns,
+              runId: RunId.make(`cursor-collab-run-${ordinal}`),
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId: RunAttemptId.make(`cursor-collab-attempt-${ordinal}`),
+              rootNodeId: NodeId.make(`cursor-collab-root-${ordinal}`),
+              appThread,
+              message: {
+                messageId: MessageId.make(`cursor-collab-msg-${ordinal}`),
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+                text: `Turn ${ordinal}`,
+                attachments: [],
+              },
+            });
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            return sentMessages.at(-1)!;
+          });
+
+        const postRewindManual = yield* runTurnOn(
+          runtime2,
+          10,
+          manualPolicy,
+          rewound.providerThread,
+          true,
+        );
+        assert.include(postRewindManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+        // Switch back to Lead, then roll back to thread_start (brand-new native conversation):
+        // next Manual turn must NOT retract Lead instructions into the clean conversation.
+        const preResetLead = yield* runTurnOn(
+          runtime2,
+          11,
+          leadPolicy,
+          rewound.providerThread,
+          true,
+        );
+        assert.include(preResetLead, T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS.trim());
+        const reset = yield* runtime2.rollbackThread({
+          providerThread: rewound.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cursor-collab-start-checkpoint"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+        assert.notStrictEqual(
+          reset.providerThread.nativeThreadRef?.nativeId,
+          rewound.providerThread.nativeThreadRef?.nativeId,
+        );
+        const postResetManual = yield* runTurnOn(
+          runtime2,
+          12,
+          manualPolicy,
+          reset.providerThread,
+          false,
+        );
+        assert.notInclude(postResetManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
   );
 
   it.effect("carries a dropped prompt forward, and resumes a checkpointed one natively", () =>

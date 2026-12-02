@@ -1,4 +1,5 @@
 import { m } from "../i18n/messages";
+import { supportsMultiAgentRouting } from "@t3tools/client-runtime/autoOrchestration";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
@@ -1369,18 +1370,38 @@ export default function ChatView(props: ChatViewProps) {
   const [executionOverride, setExecutionOverride] = useState<{
     key: string;
     mode: import("@t3tools/contracts").ExecutionMode;
+    defaultMode: import("@t3tools/contracts").ExecutionMode;
   } | null>(null);
   const autoSettings =
     activeProject && serverConfig?.environment.capabilities.autoRouting === true
       ? autoRoutingSettingsForProject(serverConfig.settings, activeProject.id)
       : undefined;
-  const supportsMultiAgent =
-    serverConfig?.environment.capabilities.multiAgentRouting === true &&
-    (activeProject?.trackedFolders?.length ?? 0) === 0;
+  const supportsMultiAgent = supportsMultiAgentRouting(
+    serverConfig?.environment.capabilities,
+    activeProject,
+  );
+  const effectiveDefaultExecutionMode =
+    autoSettings?.enabled !== true
+      ? undefined
+      : autoSettings.defaultExecutionMode === "multi-agent" && !supportsMultiAgent
+        ? "manual"
+        : autoSettings.defaultExecutionMode;
+  if (
+    executionOverride !== null &&
+    (executionOverride.key !== routeThreadKey ||
+      (serverConfig !== null &&
+        activeProject !== null &&
+        activeProject !== undefined &&
+        (autoSettings?.enabled !== true ||
+          executionOverride.defaultMode !== autoSettings.defaultExecutionMode)))
+  ) {
+    setExecutionOverride(null);
+  }
   const configuredExecutionMode =
     autoSettings?.enabled !== true
       ? undefined
-      : executionOverride?.key === routeThreadKey
+      : executionOverride?.key === routeThreadKey &&
+          executionOverride.defaultMode === autoSettings.defaultExecutionMode
         ? executionOverride.mode
         : autoSettings.defaultExecutionMode;
   const executionMode =
@@ -2920,7 +2941,11 @@ export default function ChatView(props: ChatViewProps) {
                 blocked: blockedSideEffect,
                 canSwitchToManual: executionMode !== undefined && executionMode !== "manual",
                 onSwitchToManual: () =>
-                  setExecutionOverride({ key: routeThreadKey, mode: "manual" }),
+                  setExecutionOverride({
+                    key: routeThreadKey,
+                    mode: "manual",
+                    defaultMode: autoSettings?.defaultExecutionMode ?? "manual",
+                  }),
                 onDismiss: () => setDismissedSideEffectRunId(blockedSideEffect.runId),
               },
               messages,
@@ -3936,7 +3961,12 @@ export default function ChatView(props: ChatViewProps) {
                         onSwitchToManual={
                           executionMode === undefined
                             ? undefined
-                            : () => setExecutionOverride({ key: routeThreadKey, mode: "manual" })
+                            : () =>
+                                setExecutionOverride({
+                                  key: routeThreadKey,
+                                  mode: "manual",
+                                  defaultMode: autoSettings?.defaultExecutionMode ?? "manual",
+                                })
                         }
                         onOpenChildThread={(childThreadId) =>
                           useRightPanelStore.getState().openThread(activeThreadRef, childThreadId)
@@ -3982,13 +4012,21 @@ export default function ChatView(props: ChatViewProps) {
                               <ChatComposer
                                 canOperateThread={canOperateThread}
                                 executionRouting={
-                                  executionMode === undefined
+                                  executionMode === undefined ||
+                                  effectiveDefaultExecutionMode === undefined
                                     ? undefined
                                     : {
                                         mode: executionMode,
+                                        defaultMode: effectiveDefaultExecutionMode,
                                         supportsMultiAgent,
                                         onChange: (mode) =>
-                                          setExecutionOverride({ key: routeThreadKey, mode }),
+                                          setExecutionOverride({
+                                            key: routeThreadKey,
+                                            mode,
+                                            defaultMode:
+                                              autoSettings?.defaultExecutionMode ?? "manual",
+                                          }),
+                                        onResetToDefault: () => setExecutionOverride(null),
                                       }
                                 }
                                 reportedModelSelection={reportedModelSelection}

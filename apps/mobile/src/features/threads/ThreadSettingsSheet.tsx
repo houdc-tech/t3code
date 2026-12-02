@@ -1,8 +1,9 @@
+import { supportsMultiAgentRouting } from "@t3tools/client-runtime/autoOrchestration";
 import {
   getPromptControlledTraits,
   getTraitSelectChange,
 } from "@t3tools/client-runtime/model-traits";
-import { T, useGT, useLocale, useMessages } from "gt-react-native";
+import { msg, T, useGT, useLocale, useMessages } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
 import { useSheetStackOptions } from "../layout/nested-stacks";
@@ -11,8 +12,10 @@ import {
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 import type {
   EnvironmentId,
+  ExecutionMode,
   ModelSelection,
   ProjectId,
   ProviderOptionDescriptor,
@@ -83,8 +86,9 @@ import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
 import { environmentCatalog } from "../../connection/catalog";
 import { useEnvironmentQuery } from "../../state/query";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { useThreadReportedModelSelection } from "../../state/entities";
+import { useEnvironmentServerConfig, useThreadReportedModelSelection } from "../../state/entities";
 import {
+  resolveDraftExecutionMode,
   setComposerDraftText,
   updateComposerDraftSettings,
   useComposerDraft,
@@ -306,6 +310,13 @@ type ThreadSettingsSessionProps = {
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly executionRouting?: {
+    readonly mode: ExecutionMode;
+    readonly defaultMode: ExecutionMode;
+    readonly supportsMultiAgent: boolean;
+    readonly onChange: (mode: ExecutionMode) => void;
+    readonly onResetToDefault: () => void;
+  };
 };
 
 /** The composer draft the sheet edits: the thread's own, or a queued message being edited. */
@@ -329,6 +340,7 @@ type ThreadSettingsSessionValue = {
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly executionRouting: ThreadSettingsSessionProps["executionRouting"] | undefined;
   readonly displayedDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly promptTraits: ReturnType<typeof getPromptControlledTraits>;
   readonly displayedModelSelection: ModelSelection | null;
@@ -522,11 +534,13 @@ function ThreadSettingsSessionProvider(
   const [pendingPrompt, setPendingPrompt] = useState<string | null>(null);
   const displayedPrompt = pendingModel ? (pendingPrompt ?? props.prompt) : props.prompt;
 
+  const isAutomaticRouting =
+    props.executionRouting !== undefined && props.executionRouting.mode !== "manual";
   const isApplied = (option: ModelOption) =>
     option.selection.instanceId === props.selectedModel?.instanceId &&
     option.selection.model === props.selectedModel.model;
   const isDisplayed = (option: ModelOption) =>
-    pendingModel ? option.key === pendingModel.key : isApplied(option);
+    pendingModel ? option.key === pendingModel.key : !isAutomaticRouting && isApplied(option);
 
   const displayedDescriptors = pendingModel
     ? resolveProviderOptionDescriptors({
@@ -633,14 +647,15 @@ function ThreadSettingsSessionProvider(
 
   const pressModel = (option: ModelOption) => {
     void Haptics.selectionAsync();
-    if (isApplied(option) || option.key !== pendingModel?.key) {
+    const displayedSelected = !isAutomaticRouting && isApplied(option);
+    if (displayedSelected || option.key !== pendingModel?.key) {
       setPendingPrompt(null);
     }
     setPendingModel((current) =>
       pendingModelAfterPress({
         current,
         pressed: option,
-        pressedIsApplied: isApplied(option),
+        pressedIsApplied: displayedSelected,
         restoreSelection: props.restoreSelection,
       }),
     );
@@ -664,6 +679,7 @@ function ThreadSettingsSessionProvider(
     runtimeMode: compatibleRuntimeMode,
     runtimeModeChoices,
     onUpdateRuntimeMode: props.onUpdateRuntimeMode,
+    executionRouting: props.executionRouting,
     displayedDescriptors,
     promptTraits,
     displayedModelSelection: pendingModel?.selection ?? props.selectedModel,
@@ -737,6 +753,19 @@ type ThreadSettingsProviderCatalog = {
 
 type ThreadSettingsCatalogItem =
   | {
+      readonly kind: "routingHeader";
+      readonly key: "section:routing:header";
+    }
+  | {
+      readonly kind: "routingMode";
+      readonly key: string;
+      readonly mode: "auto" | "multi-agent" | "default";
+      readonly label: string;
+      readonly subtitle: string;
+      readonly isFirst: boolean;
+      readonly isLast: boolean;
+    }
+  | {
       readonly kind: "favorites";
       readonly key: typeof FAVORITES_SECTION_KEY;
       readonly collapsible: boolean;
@@ -778,6 +807,100 @@ type ThreadSettingsCatalogItem =
       readonly kind: "options";
       readonly key: "options";
     };
+
+function ThreadSettingsRoutingHeader() {
+  const gt = useGT();
+  return (
+    <ProviderHeader
+      collapsible={false}
+      collapsed={false}
+      icon={
+        <SymbolView
+          name="bolt.circle"
+          size={15}
+          tintColorClassName="accent-icon"
+          type="monochrome"
+        />
+      }
+      label={gt("Automatic")}
+      modelCount={0}
+      onToggle={() => undefined}
+    />
+  );
+}
+
+function ThreadSettingsRoutingRow(props: {
+  readonly item: Extract<ThreadSettingsCatalogItem, { kind: "routingMode" }>;
+}) {
+  const session = useThreadSettingsSession();
+  const presentation = useThreadSettingsPickerPresentation();
+  const isDefaultReset = props.item.mode === "default";
+  const selected =
+    !isDefaultReset &&
+    session.pendingModel === null &&
+    session.executionRouting?.mode === props.item.mode;
+
+  return (
+    <View
+      className={cn(
+        "mx-4 min-h-[44px] flex-row items-center gap-2 bg-grouped-card px-4 android:min-h-[48px]",
+        props.item.isFirst && "rounded-t-2xl",
+        props.item.isLast ? "rounded-b-2xl" : "border-b border-border-subtle",
+      )}
+    >
+      <Pressable
+        accessibilityLabel={`${props.item.label}. ${props.item.subtitle}`}
+        accessibilityRole={isDefaultReset ? "button" : "radio"}
+        {...(isDefaultReset ? {} : { accessibilityState: { checked: selected } })}
+        className="min-h-[44px] min-w-0 flex-1 flex-row items-center gap-2.5 active:opacity-70 android:min-h-[48px]"
+        onPress={() => {
+          void Haptics.selectionAsync();
+          if (isDefaultReset) {
+            session.executionRouting?.onResetToDefault();
+          } else {
+            session.executionRouting?.onChange(props.item.mode as ExecutionMode);
+          }
+          presentation.onClose();
+        }}
+      >
+        <View className="shrink-0">
+          <SymbolView
+            name={
+              isDefaultReset
+                ? "arrow.uturn.backward"
+                : props.item.mode === "multi-agent"
+                  ? "flowchart"
+                  : "bolt.circle"
+            }
+            size={16}
+            tintColorClassName="accent-icon"
+            type="monochrome"
+          />
+        </View>
+        <View className="min-w-0 flex-1">
+          <Text
+            className="min-w-0 shrink text-base font-t3-medium text-foreground"
+            numberOfLines={1}
+          >
+            {props.item.label}
+          </Text>
+          <Text className="text-xs text-foreground-muted" numberOfLines={1}>
+            {props.item.subtitle}
+          </Text>
+        </View>
+        {selected ? (
+          <SymbolView
+            name="checkmark"
+            size={16}
+            tintColorClassName="accent-icon"
+            type="monochrome"
+            weight="semibold"
+          />
+        ) : null}
+      </Pressable>
+    </View>
+  );
+}
 
 function ThreadSettingsModelListRow(props: {
   readonly option: ModelOption;
@@ -943,6 +1066,80 @@ function buildThreadSettingsCatalogItems(
   resolve: MessageResolver,
   locale: string,
 ): ReadonlyArray<ThreadSettingsCatalogItem> {
+  const routingItems: ReadonlyArray<ThreadSettingsCatalogItem> = (() => {
+    const routing = session.executionRouting;
+    if (routing === undefined || session.favoritesOnly || session.providerFilter !== null) {
+      return [];
+    }
+    const autoLabel = resolve(msg("Auto", { $context: "automatic model selection" }));
+    const autoSubtitle = resolve(msg("Smart model"));
+    const multiLabel = resolve(msg("Multi-Agent", { $context: "coordinated execution mode" }));
+    const multiSubtitle = resolve(msg("Lead & delegate"));
+    const defaultModeLabel =
+      routing.defaultMode === "multi-agent"
+        ? multiLabel
+        : routing.defaultMode === "auto"
+          ? autoLabel
+          : resolve(msg("Manual", { $context: "manual model selection" }));
+    const queryTokens = session.searchQuery
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((token) => token.length > 0);
+    const candidates = [
+      {
+        mode: "auto" as const,
+        key: "routing:auto",
+        label: autoLabel,
+        subtitle: autoSubtitle,
+        keywords: ["auto", "automatic", "routing", "smart"],
+      },
+      ...(routing.supportsMultiAgent
+        ? [
+            {
+              mode: "multi-agent" as const,
+              key: "routing:multi-agent",
+              label: multiLabel,
+              subtitle: multiSubtitle,
+              keywords: ["multi", "agent", "multi-agent", "lead", "orchestrator", "delegate"],
+            },
+          ]
+        : []),
+      ...(routing.mode !== routing.defaultMode
+        ? [
+            {
+              mode: "default" as const,
+              key: "routing:default",
+              label: resolve(msg("Use project default")),
+              subtitle: defaultModeLabel,
+              keywords: ["default", "reset", "project", "manual", "auto", "multi-agent"],
+            },
+          ]
+        : []),
+    ].filter((entry) => {
+      if (queryTokens.length === 0) return true;
+      const haystack = [entry.label, entry.subtitle, ...entry.keywords].join(" ").toLowerCase();
+      return queryTokens.every((token) => haystack.includes(token));
+    });
+    if (candidates.length === 0) {
+      return [];
+    }
+    return [
+      {
+        kind: "routingHeader" as const,
+        key: "section:routing:header",
+      },
+      ...candidates.map((entry, index) => ({
+        kind: "routingMode" as const,
+        key: entry.key,
+        mode: entry.mode,
+        label: entry.label,
+        subtitle: entry.subtitle,
+        isFirst: index === 0,
+        isLast: index === candidates.length - 1,
+      })),
+    ];
+  })();
   const isUnfiltered =
     !session.favoritesOnly &&
     session.providerFilter === null &&
@@ -972,6 +1169,7 @@ function buildThreadSettingsCatalogItems(
         ];
 
   return [
+    ...routingItems,
     ...favoritesItems,
     ...session.providerGroups.flatMap((group) => {
       if (session.providerFilter !== null && group.providerKey !== session.providerFilter) {
@@ -1209,6 +1407,12 @@ function ThreadSettingsMainContent(props: {
   // showed it half transparent. The list's item layout animation still moves rows on filter changes.
   const renderCatalogItem = (itemProps: LegendListRenderItemProps<ThreadSettingsCatalogItem>) => {
     const item = itemProps.item;
+    if (item.kind === "routingHeader") {
+      return <ThreadSettingsRoutingHeader />;
+    }
+    if (item.kind === "routingMode") {
+      return <ThreadSettingsRoutingRow item={item} />;
+    }
     if (item.kind === "favorites") {
       return <ThreadSettingsFavoritesListHeader item={item} />;
     }
@@ -1580,8 +1784,12 @@ export function ExistingThreadSettingsRouteScreen({
 }: StaticScreenProps<ExistingThreadSettingsRouteParams>) {
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
   // Reads the same environmentId/threadId params as the Thread route beneath it.
-  const { selectedThread, selectedThreadDetailRef, selectedEnvironmentRuntime } =
-    useThreadSelection();
+  const {
+    selectedThread,
+    selectedThreadProject,
+    selectedThreadDetailRef,
+    selectedEnvironmentRuntime,
+  } = useThreadSelection();
   const { selectedThreadCwd } = useSelectedThreadWorktree();
   // Streamed text would otherwise re-render the whole model picker on every delta.
   const structure = useQuietThreadStructure(selectedThreadDetailRef);
@@ -1602,6 +1810,28 @@ export function ExistingThreadSettingsRouteScreen({
     selectedEnvironmentRuntime?.serverConfig ?? null,
     selectedThreadCwd,
   );
+  const autoSettings =
+    serverConfig?.environment.capabilities.autoRouting === true
+      ? autoRoutingSettingsForProject(serverConfig.settings, selectedThread.projectId)
+      : undefined;
+  const supportsMultiAgent = supportsMultiAgentRouting(
+    serverConfig?.environment.capabilities,
+    selectedThreadProject,
+  );
+  const effectiveDefaultExecutionMode =
+    queuedRunEdit === null && autoSettings?.enabled === true
+      ? autoSettings.defaultExecutionMode === "multi-agent" && !supportsMultiAgent
+        ? "manual"
+        : autoSettings.defaultExecutionMode
+      : undefined;
+  const configuredExecutionMode =
+    queuedRunEdit === null && autoSettings?.enabled === true
+      ? resolveDraftExecutionMode(draftSettings, autoSettings.defaultExecutionMode)
+      : undefined;
+  const currentExecutionMode =
+    configuredExecutionMode === "multi-agent" && !supportsMultiAgent
+      ? "manual"
+      : configuredExecutionMode;
   const modelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
   const lockedProviderInstanceId = threadAllowsProviderSwitch({
     thread: selectedThread,
@@ -1636,14 +1866,20 @@ export function ExistingThreadSettingsRouteScreen({
       prompt={prompt}
       onPromptChange={(text) => setComposerDraftText(draftKey, text)}
       reportedModelSelection={reportedModelSelection}
-      onSelectModel={(option) =>
+      onSelectModel={(option) => {
+        if (autoSettings?.enabled === true && queuedRunEdit === null) {
+          updateComposerDraftSettings(draftKey, {
+            executionMode: "manual",
+            executionModeDefault: autoSettings.defaultExecutionMode,
+          });
+        }
         updateModelSelection(
           withStoredThreadModelOptions(
             withRememberedModelOptions(option.selection),
             selectedThread.modelSelection,
           ),
-        )
-      }
+        );
+      }}
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={resolveProviderOptionDescriptors({
         capabilities: currentModelOption?.capabilities,
@@ -1655,6 +1891,27 @@ export function ExistingThreadSettingsRouteScreen({
       }}
       runtimeMode={threadDraftSettings.runtimeMode ?? selectedThread.runtimeMode}
       onUpdateRuntimeMode={(runtimeMode) => updateComposerDraftSettings(threadKey, { runtimeMode })}
+      {...(currentExecutionMode === undefined ||
+      effectiveDefaultExecutionMode === undefined ||
+      autoSettings === undefined
+        ? {}
+        : {
+            executionRouting: {
+              mode: currentExecutionMode,
+              defaultMode: effectiveDefaultExecutionMode,
+              supportsMultiAgent,
+              onChange: (executionMode) =>
+                updateComposerDraftSettings(draftKey, {
+                  executionMode,
+                  executionModeDefault: autoSettings.defaultExecutionMode,
+                }),
+              onResetToDefault: () =>
+                updateComposerDraftSettings(draftKey, {
+                  executionMode: undefined,
+                  executionModeDefault: undefined,
+                }),
+            },
+          })}
       onClose={() => navigation.goBack()}
     />
   );
@@ -1664,6 +1921,32 @@ export function ExistingThreadSettingsRouteScreen({
 export function NewTaskThreadSettingsRouteScreen() {
   const flow = useNewTaskFlow();
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
+  const serverConfig = useEnvironmentServerConfig(
+    flow.selectedProject?.environmentId ?? flow.selectedEnvironmentId,
+  );
+  const draftSettings = useComposerDraftSettings(flow.draftKey);
+  const autoSettings =
+    flow.selectedProject !== null && serverConfig?.environment.capabilities.autoRouting === true
+      ? autoRoutingSettingsForProject(serverConfig.settings, flow.selectedProject.id)
+      : undefined;
+  const supportsMultiAgent = supportsMultiAgentRouting(
+    serverConfig?.environment.capabilities,
+    flow.selectedProject,
+  );
+  const effectiveDefaultExecutionMode =
+    flow.draftKey !== null && autoSettings?.enabled === true
+      ? autoSettings.defaultExecutionMode === "multi-agent" && !supportsMultiAgent
+        ? "manual"
+        : autoSettings.defaultExecutionMode
+      : undefined;
+  const configuredExecutionMode =
+    flow.draftKey !== null && autoSettings?.enabled === true
+      ? resolveDraftExecutionMode(draftSettings, autoSettings.defaultExecutionMode)
+      : undefined;
+  const currentExecutionMode =
+    configuredExecutionMode === "multi-agent" && !supportsMultiAgent
+      ? "manual"
+      : configuredExecutionMode;
   const optionDescriptors = resolveProviderOptionDescriptors({
     capabilities: flow.selectedModelOption?.capabilities,
     selections: flow.selectedModel?.options,
@@ -1679,12 +1962,48 @@ export function NewTaskThreadSettingsRouteScreen() {
       selectedModel={flow.selectedModel}
       prompt={flow.prompt}
       onPromptChange={flow.setPrompt}
-      onSelectModel={(option) => flow.setSelectedModelKey(option.key, option.selection.options)}
+      onSelectModel={(option) => {
+        if (flow.draftKey !== null && autoSettings?.enabled === true) {
+          updateComposerDraftSettings(flow.draftKey, {
+            executionMode: "manual",
+            executionModeDefault: autoSettings.defaultExecutionMode,
+          });
+        }
+        flow.setSelectedModelKey(option.key, option.selection.options);
+      }}
       restoreSelection={withRememberedModelOptions}
       optionDescriptors={optionDescriptors}
       onUpdateOptionSelections={flow.setSelectedModelOptions}
       runtimeMode={flow.runtimeMode}
       onUpdateRuntimeMode={flow.setRuntimeMode}
+      {...(currentExecutionMode !== undefined &&
+      effectiveDefaultExecutionMode !== undefined &&
+      autoSettings !== undefined &&
+      flow.draftKey !== null
+        ? {
+            executionRouting: {
+              mode: currentExecutionMode,
+              defaultMode: effectiveDefaultExecutionMode,
+              supportsMultiAgent,
+              onChange: (executionMode) => {
+                if (flow.draftKey !== null) {
+                  updateComposerDraftSettings(flow.draftKey, {
+                    executionMode,
+                    executionModeDefault: autoSettings.defaultExecutionMode,
+                  });
+                }
+              },
+              onResetToDefault: () => {
+                if (flow.draftKey !== null) {
+                  updateComposerDraftSettings(flow.draftKey, {
+                    executionMode: undefined,
+                    executionModeDefault: undefined,
+                  });
+                }
+              },
+            },
+          }
+        : {})}
       onClose={() => navigation.goBack()}
     />
   );

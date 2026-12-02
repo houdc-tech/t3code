@@ -294,6 +294,7 @@ export const make = Effect.gen(function* () {
       freshContext: true,
       autoRouting: true,
       multiAgentRouting,
+      leadMultiAgentRouting: true,
       scheduledTaskThreadModes: true,
       npmReleaseLookup: true,
       voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),

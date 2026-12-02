@@ -114,7 +114,9 @@ const makeServerConfig = (
   supportsIssues = false,
   autoRouting = false,
   multiAgentRouting = false,
+  leadMultiAgentRouting?: boolean,
   managedPolicy?: ServerConfig["managedPolicy"],
+  settings: Record<string, unknown> = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -124,6 +126,7 @@ const makeServerConfig = (
         issues: supportsIssues,
         autoRouting,
         multiAgentRouting,
+        ...(leadMultiAgentRouting === undefined ? {} : { leadMultiAgentRouting }),
       },
     },
     auth,
@@ -139,7 +142,7 @@ const makeServerConfig = (
       otlpTracesEnabled: false,
       otlpMetricsEnabled: false,
     },
-    settings: {},
+    settings,
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
@@ -486,6 +489,22 @@ const publishServerConfigSnapshot = () => {
   }
 };
 
+const publishShellSnapshot = () => {
+  if (shellSubscriber === null) return;
+  sequence += 1;
+  Queue.offerUnsafe(shellSubscriber, {
+    kind: "snapshot",
+    snapshot: {
+      schemaVersion: 1,
+      snapshotSequence: sequence,
+      projects,
+      threads: threads.filter((thread) => !thread.olderSettled).map(shellOf),
+      archivedThreads: [],
+    },
+  });
+  Queue.offerUnsafe(shellSubscriber, { kind: "synchronized" });
+};
+
 const handlers: Record<string, (input: never) => unknown> = {
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
   // later command on its thread. Accepted commands' events never arrive.
@@ -644,12 +663,15 @@ export function installFakeEnvironment(
     readonly acceptCommands?: boolean;
     readonly autoRouting?: boolean;
     readonly multiAgentRouting?: boolean;
+    readonly leadMultiAgentRouting?: boolean;
+    readonly trackedFolders?: OrchestrationProjectShell["trackedFolders"];
     readonly managedPolicy?: ServerConfig["managedPolicy"];
     readonly keybindings?: ResolvedKeybindingsConfig;
     readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    readonly settings?: Record<string, unknown>;
   },
 ): Disposable {
   threads = fixtures;
@@ -659,21 +681,28 @@ export function installFakeEnvironment(
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       options?.autoRouting,
       options?.multiAgentRouting,
+      options?.leadMultiAgentRouting,
       options?.managedPolicy,
+      options?.settings,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   publishServerConfigSnapshot();
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;
+  const primaryProject: OrchestrationProjectShell =
+    options?.trackedFolders === undefined
+      ? project
+      : { ...project, trackedFolders: options.trackedFolders };
   projects = [
-    project,
+    primaryProject,
     ...(options?.extraProjects ?? []).map((extra) => ({
       ...project,
       ...extra,
       workspaceRoot: `/workspace/${extra.title}`,
     })),
   ];
+  publishShellSnapshot();
   holdCommand = options?.holdCommand ?? (() => false);
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
@@ -701,6 +730,7 @@ export function installFakeEnvironment(
       dispatched = [];
       acceptCommands = false;
       projects = [project];
+      publishShellSnapshot();
       holdCommand = () => false;
       pendingDispatches = [];
       pendingAssetUrls = [];
@@ -756,6 +786,17 @@ export function answerRpc(method: string, handler: (input: never) => unknown): D
       else delete handlers[method];
     },
   };
+}
+
+/** Updates the active server settings in place and pushes a live snapshot to subscribers. */
+export function updateFakeServerSettings(
+  updater: (settings: ServerConfig["settings"]) => ServerConfig["settings"],
+): void {
+  baseServerConfig = {
+    ...baseServerConfig,
+    settings: updater(baseServerConfig.settings),
+  };
+  publishServerConfigSnapshot();
 }
 
 /** Delivers one domain event, such as a run or turn-item update, to the thread's subscription. */

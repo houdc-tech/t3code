@@ -1,10 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
   type ManagedPolicySummary,
   type ModelSelection,
   type OrchestrationV2AppThread,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   type RuntimeMode,
   type ServerProvider,
@@ -284,3 +286,270 @@ it.layer(
     }),
   );
 });
+
+const makeProviderStub = (input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly driver: string;
+  readonly enabled?: boolean;
+  readonly unauthenticated?: boolean;
+}) =>
+  ({
+    instanceId: input.instanceId,
+    driverKind: ProviderDriverKind.make(input.driver),
+    snapshot: {
+      getSnapshot: Effect.succeed({
+        instanceId: input.instanceId,
+        driver: ProviderDriverKind.make(input.driver),
+        enabled: input.enabled ?? true,
+        installed: true,
+        auth: { status: input.unauthenticated ? "unauthenticated" : "authenticated" },
+        status: input.enabled === false ? "disabled" : "ready",
+        version: null,
+        checkedAt: "2026-11-27T00:00:00.000Z",
+        supportedRuntimeModes: supportedRuntimeModesByInstance.get(input.instanceId) ?? [
+          "approval-required",
+          "auto-accept-edits",
+          "full-access",
+        ],
+        slashCommands: [],
+        skills: [],
+        models: [],
+      } as ServerProvider),
+    },
+  }) as ProviderInstance;
+
+const collaborationLayer = (input: {
+  readonly instances: ReadonlyArray<ReturnType<typeof makeProviderStub>>;
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
+}) =>
+  RuntimePolicy.layerFromProjectStore.pipe(
+    Layer.provide(ServerSettings.layerTest(input.settings ?? {})),
+    Layer.provide(layerWorkspaceFoldersTest),
+    Layer.provide(
+      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+        getInstance: (instanceId) =>
+          Effect.succeed(input.instances.find((entry) => entry.instanceId === instanceId)),
+        listInstances: Effect.succeed(input.instances),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.never,
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(ProjectStore.ProjectStoreV2)({
+        get: () =>
+          Effect.succeedSome({
+            projectId,
+            title: "Project",
+            workspaceRoot: "/project-root",
+            defaultModelSelection: null,
+            defaultThreadEnvMode: null,
+            hasCustomTitle: false,
+            autoPull: false,
+            faviconPath: null,
+            projectIcon: null,
+            scripts: [],
+            trackedFolders: [],
+            pinnedAt: null,
+            archivedAt: null,
+            createdAt: "2026-06-21T00:00:00.000Z",
+            updatedAt: "2026-06-21T00:00:00.000Z",
+            deletedAt: null,
+          }),
+      }),
+    ),
+  );
+
+it.effect(
+  "resolves orchestrationCollaboration for Lead Multi-Agent and Antigravity Orchestrator",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const antigravity = makeProviderStub({
+        instanceId: antigravityInstanceId,
+        driver: "antigravity",
+      });
+      const codex = makeProviderStub({ instanceId: providerInstanceId, driver: "codex" });
+      const disabledCodex = makeProviderStub({
+        instanceId: providerInstanceId,
+        driver: "codex",
+        enabled: false,
+      });
+      const topThread = makeThread({ now, worktreePath: "/work" });
+      const childThread: OrchestrationV2AppThread = {
+        ...topThread,
+        id: ThreadId.make("thread:child"),
+        lineage: {
+          parentThreadId: topThread.id,
+          relationshipToParent: "subagent",
+          rootThreadId: topThread.id,
+        },
+      };
+      const orchestratorSelection = {
+        instanceId: antigravityInstanceId,
+        model: "gemini-pro-orchestrator-neon",
+      };
+      const resolveWith = <E>(
+        layer: Layer.Layer<RuntimePolicy.RuntimePolicyV2, E>,
+        args: Parameters<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>[0],
+      ) =>
+        Effect.gen(function* () {
+          const policy = yield* RuntimePolicy.RuntimePolicyV2;
+          return yield* policy.resolve(args);
+        }).pipe(Effect.provide(layer));
+
+      const multiWithPeer = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity, codex] }),
+        {
+          thread: topThread,
+          modelSelection: orchestratorSelection,
+          autoRouting: {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          },
+        },
+      );
+      assert.equal(multiWithPeer.orchestrationCollaboration, "cross-provider");
+      assert.deepEqual(multiWithPeer.orchestrationReviewPolicy, {
+        mode: "when-writing",
+        maxReviewRounds: 2,
+      });
+
+      const multiSingleProvider = yield* resolveWith(
+        collaborationLayer({
+          instances: [antigravity, disabledCodex],
+          settings: {
+            autoOrchestration: {
+              ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+              reviewPolicy: "always",
+              maxReviewRounds: 1,
+            },
+          },
+        }),
+        {
+          thread: topThread,
+          modelSelection: orchestratorSelection,
+          autoRouting: {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          },
+        },
+      );
+      assert.equal(multiSingleProvider.orchestrationCollaboration, "multi-agent");
+      assert.deepEqual(multiSingleProvider.orchestrationReviewPolicy, {
+        mode: "always",
+        maxReviewRounds: 1,
+      });
+
+      const manualOrchestratorWithPeer = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity, codex] }),
+        { thread: topThread, modelSelection: orchestratorSelection },
+      );
+      assert.equal(manualOrchestratorWithPeer.orchestrationCollaboration, "cross-provider");
+
+      const manualOrchestratorSingleProvider = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity] }),
+        { thread: topThread, modelSelection: orchestratorSelection },
+      );
+      assert.isUndefined(manualOrchestratorSingleProvider.orchestrationCollaboration);
+
+      const manualOrchestratorCrossDisabled = yield* resolveWith(
+        collaborationLayer({
+          instances: [antigravity, codex],
+          settings: {
+            autoOrchestration: {
+              ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+              allowCrossProviderDelegation: false,
+            },
+          },
+        }),
+        { thread: topThread, modelSelection: orchestratorSelection },
+      );
+      assert.isUndefined(manualOrchestratorCrossDisabled.orchestrationCollaboration);
+
+      const manualOrchestratorAutoDisabled = yield* resolveWith(
+        collaborationLayer({
+          instances: [antigravity, codex],
+          settings: {
+            autoOrchestration: {
+              ...DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
+              enabled: false,
+            },
+          },
+        }),
+        { thread: topThread, modelSelection: orchestratorSelection },
+      );
+      assert.isUndefined(manualOrchestratorAutoDisabled.orchestrationCollaboration);
+
+      const manualPlainModel = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity, codex] }),
+        { thread: topThread, modelSelection },
+      );
+      assert.isUndefined(manualPlainModel.orchestrationCollaboration);
+      assert.isUndefined(manualPlainModel.orchestrationReviewPolicy);
+
+      const childTurn = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity, codex] }),
+        {
+          thread: childThread,
+          modelSelection: orchestratorSelection,
+          autoRouting: {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          },
+        },
+      );
+      assert.isUndefined(childTurn.orchestrationCollaboration);
+      assert.isUndefined(childTurn.orchestrationReviewPolicy);
+
+      const forkThread: OrchestrationV2AppThread = {
+        ...topThread,
+        id: ThreadId.make("thread:fork"),
+        lineage: {
+          parentThreadId: topThread.id,
+          relationshipToParent: "fork",
+          rootThreadId: topThread.id,
+        },
+      };
+      const forkTurn = yield* resolveWith(collaborationLayer({ instances: [antigravity, codex] }), {
+        thread: forkThread,
+        modelSelection: orchestratorSelection,
+        autoRouting: {
+          taskType: "code_edit",
+          mode: "multi-agent",
+          strategy: "lead",
+          reason: "lead_model",
+        },
+      });
+      assert.equal(forkTurn.orchestrationCollaboration, "cross-provider");
+      assert.deepEqual(forkTurn.orchestrationReviewPolicy, {
+        mode: "when-writing",
+        maxReviewRounds: 2,
+      });
+
+      const delegatedTurn = yield* resolveWith(
+        collaborationLayer({ instances: [antigravity, codex] }),
+        {
+          thread: {
+            ...topThread,
+            delegatedFrom: {} as NonNullable<OrchestrationV2AppThread["delegatedFrom"]>,
+          },
+          modelSelection: orchestratorSelection,
+          autoRouting: {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          },
+        },
+      );
+      assert.isUndefined(delegatedTurn.orchestrationCollaboration);
+      assert.isUndefined(delegatedTurn.orchestrationReviewPolicy);
+    }),
+);

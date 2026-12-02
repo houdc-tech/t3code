@@ -167,7 +167,7 @@ export function blockedAutoRuntimeFallback(input: {
     latest === null ||
     latest.status !== "failed" ||
     latest.autoRouting === undefined ||
-    latest.autoRouting.mode === "multi-agent" ||
+    (latest.autoRouting.mode === "multi-agent" && latest.autoRouting.strategy !== "lead") ||
     latest.autoRouting.previousRunId !== undefined ||
     latest.autoManagedTask === true ||
     (latest.startedAt === null && latest.autoStartupFailure === true)

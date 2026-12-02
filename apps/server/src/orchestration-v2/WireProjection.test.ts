@@ -27,6 +27,10 @@ import * as Schema from "effect/Schema";
 import { coalesceLiveUpdatedEvents } from "./ThreadLiveEventCoalescer.ts";
 import {
   makeLiveBodyDeduper,
+  downgradeLeadAutoRoutingRun,
+  parseWireClientCapabilities,
+  projectThreadProjectionForWire,
+  projectThreadStreamItemForClient,
   projectTurnItemForWire,
   projectTurnItemForDetail,
   projectDomainEventForWire,
@@ -573,5 +577,125 @@ describe("live body deduper", () => {
   it("ships a reply whole when its message arrives after it", () => {
     const first = reply(1, "a");
     expect([first, message(2, "a")].map(makeLiveBodyDeduper())[0]).toBe(first);
+  });
+
+  it("down-projects Lead Multi-Agent runs for legacy clients without mutating shared cached events", () => {
+    expect(parseWireClientCapabilities(undefined)).toEqual({});
+    expect(parseWireClientCapabilities("settingsSecretReferences,autoLeadMultiAgent")).toEqual({
+      autoLeadMultiAgent: true,
+    });
+
+    const leadRun = {
+      id: "run:lead",
+      threadId: base.threadId,
+      ordinal: 1,
+      userMessageId: MessageId.make("msg-lead"),
+      status: "running",
+      requestedAt: at,
+      startedAt: at,
+      completedAt: null,
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      autoRouting: {
+        taskType: "code_edit",
+        mode: "multi-agent",
+        strategy: "lead",
+        reason: "lead_model",
+      },
+      rootNodeId: null,
+      providerThreadId: null,
+      activeAttemptId: null,
+      error: null,
+    } as unknown as OrchestrationV2ThreadProjection["runs"][number];
+
+    const downgraded = downgradeLeadAutoRoutingRun(leadRun);
+    expect(downgraded.autoRouting).toEqual({
+      taskType: "code_edit",
+      reason: "provider_priority",
+    });
+    expect("mode" in downgraded.autoRouting!).toBe(false);
+    expect("strategy" in downgraded.autoRouting!).toBe(false);
+    expect(leadRun.autoRouting?.strategy).toBe("lead");
+
+    for (const type of ["run.created", "run.updated"] as const) {
+      const domainEvent: OrchestrationV2DomainEvent = {
+        eventId: EventId.make(`evt-${type}`),
+        aggregateId: base.threadId,
+        threadId: base.threadId,
+        runId: leadRun.id,
+        occurredAt: at,
+        type,
+        payload: leadRun,
+      } as unknown as OrchestrationV2DomainEvent;
+      const legacyEvent = projectDomainEventForWire(domainEvent, {});
+      expect(legacyEvent).not.toBe(domainEvent);
+      expect((legacyEvent.payload as typeof leadRun).autoRouting).toEqual({
+        taskType: "code_edit",
+        reason: "provider_priority",
+      });
+      expect(projectDomainEventForWire(domainEvent, { autoLeadMultiAgent: true })).toBe(
+        domainEvent,
+      );
+
+      const streamItem: OrchestrationV2ThreadStreamItem = {
+        kind: "event",
+        sequence: 10,
+        event: domainEvent,
+      };
+      const legacyStream = projectThreadStreamItemForClient(streamItem, {});
+      expect(legacyStream).not.toBe(streamItem);
+      expect(leadRun.autoRouting?.reason).toBe("lead_model");
+      expect(projectThreadStreamItemForClient(streamItem, { autoLeadMultiAgent: true })).toBe(
+        streamItem,
+      );
+    }
+
+    const projection = {
+      runs: [leadRun],
+      checkpoints: [],
+      contextHandoffs: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const legacySnapshot = projectThreadProjectionForWire(projection, {});
+    expect(legacySnapshot.runs[0]?.autoRouting).toEqual({
+      taskType: "code_edit",
+      reason: "provider_priority",
+    });
+    const streamSnap: OrchestrationV2ThreadStreamItem = {
+      kind: "snapshot",
+      snapshotSequence: 5,
+      projection,
+    };
+    const projectedStreamSnap = projectThreadStreamItemForClient(streamSnap, {});
+    expect(
+      projectedStreamSnap.kind === "snapshot" && projectedStreamSnap.projection.runs[0],
+    ).toEqual(downgraded);
+    expect(leadRun.autoRouting?.strategy).toBe("lead");
+
+    // Already-projected unrelated events (such as tool turn items) are returned untouched by identity.
+    const toolItem: OrchestrationV2ThreadStreamItem = {
+      kind: "event",
+      sequence: 11,
+      event: projectDomainEventForWire({
+        eventId: EventId.make("evt-tool-item"),
+        aggregateId: base.threadId,
+        threadId: base.threadId,
+        runId: leadRun.id,
+        occurredAt: at,
+        type: "turn-item.updated",
+        payload: {
+          ...base,
+          type: "command_execution",
+          command: "echo hi",
+          output: "hi",
+          status: "completed",
+        },
+      } as unknown as OrchestrationV2DomainEvent),
+    };
+    expect(projectThreadStreamItemForClient(toolItem, {})).toBe(toolItem);
   });
 });

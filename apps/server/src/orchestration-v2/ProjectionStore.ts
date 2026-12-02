@@ -6856,7 +6856,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       sql<PayloadRow>`SELECT run.payload_json FROM orchestration_v2_projection_runs AS run
       JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = run.thread_id
       WHERE run.status = 'starting' AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
-        AND json_extract(run.payload_json, '$.autoRouting.mode') = 'multi-agent'`.pipe(
+        AND json_extract(run.payload_json, '$.autoRouting.mode') = 'multi-agent'
+        AND COALESCE(json_extract(run.payload_json, '$.autoRouting.strategy'), '') != 'lead'`.pipe(
         Effect.flatMap((rows) => Effect.forEach(rows, (row) => decodeRunPayload(row.payload_json))),
         Effect.mapError(controlReadError(ThreadId.make("auto-orchestration"))),
       );
@@ -6871,7 +6872,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND json_extract(thread.payload_json, '$.snoozedAt') IS NULL
         AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'settled'
         AND json_extract(run.payload_json, '$.autoRouting') IS NOT NULL
-        AND json_extract(run.payload_json, '$.autoRouting.mode') IS NULL
+        AND (json_extract(run.payload_json, '$.autoRouting.mode') IS NULL
+          OR json_extract(run.payload_json, '$.autoRouting.strategy') = 'lead')
         AND json_extract(run.payload_json, '$.autoRouting.previousRunId') IS NULL
         AND json_extract(run.payload_json, '$.autoManagedTask') IS NOT 1
         AND run.ordinal = (
@@ -6976,59 +6978,114 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((rows) => rows[0]?.count ?? 0),
         Effect.mapError(controlReadError(threadId)),
       );
+    const DELEGATION_LINEAGE_MAX_DEPTH = 512;
+    const DELEGATION_SUBAGENT_TREE_MAX_DEPTH = 32;
     const getDelegationUsage: ProjectionStoreV2Shape["getDelegationUsage"] = Effect.fn(
       "ProjectionStore.getDelegationUsage",
     )(function* (threadId, runId) {
       const rootRows = yield* sql<{
-        readonly thread_id: string;
-        readonly run_id: string;
-        readonly provider_instance_id: string;
+        readonly truncated: number;
+        readonly thread_id: string | null;
+        readonly run_id: string | null;
+        readonly provider_instance_id: string | null;
       }>`
-        WITH RECURSIVE lineage(thread_id, run_id, provider_instance_id, is_auto, depth) AS (
+        WITH RECURSIVE lineage(thread_id, run_id) AS (
+          SELECT r.thread_id, r.run_id
+          FROM orchestration_v2_projection_runs AS r
+          WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
+          UNION
+          SELECT pr.thread_id, pr.run_id
+          FROM lineage AS l
+          CROSS JOIN orchestration_v2_projection_subagents AS s
+          CROSS JOIN orchestration_v2_projection_runs AS pr
+          WHERE s.child_thread_id = l.thread_id
+            AND s.origin = 'app_owned'
+            AND s.run_id IS NOT NULL
+            AND pr.run_id = s.run_id
+            AND pr.thread_id = s.thread_id
+          UNION
+          SELECT pr.thread_id, pr.run_id
+          FROM lineage AS l
+          CROSS JOIN orchestration_v2_projection_runs AS cr
+          CROSS JOIN orchestration_v2_projection_messages AS cm
+          CROSS JOIN orchestration_v2_projection_runs AS pr
+          WHERE cr.run_id = l.run_id
+            AND cr.thread_id = l.thread_id
+            AND cm.message_id = CASE
+              WHEN json_valid(cr.payload_json) THEN json_extract(cr.payload_json, '$.userMessageId')
+            END
+            AND cm.thread_id = cr.thread_id
+            AND CASE
+              WHEN json_valid(cm.payload_json) THEN
+                json_extract(cm.payload_json, '$.delegatedCompletion.parentRunId')
+            END IS NOT NULL
+            AND pr.run_id = CASE
+              WHEN json_valid(cm.payload_json) THEN
+                json_extract(cm.payload_json, '$.delegatedCompletion.parentRunId')
+            END
+            AND pr.thread_id = cr.thread_id
+          LIMIT ${DELEGATION_LINEAGE_MAX_DEPTH + 2}
+        ),
+        thread_ancestors(thread_id, depth, visited) AS (
+          SELECT ${threadId}, 0, char(30) || ${threadId} || char(30)
+          UNION ALL
+          SELECT s.thread_id, ta.depth + 1, ta.visited || s.thread_id || char(30)
+          FROM thread_ancestors AS ta
+          CROSS JOIN orchestration_v2_projection_subagents AS s
+          WHERE s.child_thread_id = ta.thread_id
+            AND s.origin = 'app_owned'
+            AND ta.depth <= ${DELEGATION_LINEAGE_MAX_DEPTH}
+            AND instr(ta.visited, char(30) || s.thread_id || char(30)) = 0
+          LIMIT ${DELEGATION_LINEAGE_MAX_DEPTH + 2}
+        ),
+        thread_depths(thread_id, depth) AS (
+          SELECT thread_id, MAX(depth)
+          FROM thread_ancestors
+          GROUP BY thread_id
+        )
+        SELECT
+          CASE
+            WHEN (SELECT COUNT(*) FROM lineage) > ${DELEGATION_LINEAGE_MAX_DEPTH + 1}
+            THEN 1
+            ELSE 0
+          END AS truncated,
+          auto_root.thread_id AS thread_id,
+          auto_root.run_id AS run_id,
+          auto_root.provider_instance_id AS provider_instance_id
+        FROM (SELECT 1)
+        LEFT JOIN (
           SELECT
             r.thread_id,
             r.run_id,
-            COALESCE(json_extract(r.payload_json, '$.providerInstanceId'), r.provider),
-            CASE
-              WHEN json_extract(r.payload_json, '$.autoRouting') IS NOT NULL
-                OR json_extract(r.payload_json, '$.autoManagedTask') = 1
-              THEN 1
-              ELSE 0
-            END,
-            0
-          FROM orchestration_v2_projection_runs AS r
-          WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
-          UNION ALL
-          SELECT
-            pr.thread_id,
-            pr.run_id,
-            COALESCE(json_extract(pr.payload_json, '$.providerInstanceId'), pr.provider),
-            CASE
-              WHEN json_extract(pr.payload_json, '$.autoRouting') IS NOT NULL
-                OR json_extract(pr.payload_json, '$.autoManagedTask') = 1
-              THEN 1
-              ELSE 0
-            END,
-            l.depth + 1
+            COALESCE(json_extract(r.payload_json, '$.providerInstanceId'), r.provider) AS provider_instance_id
           FROM lineage AS l
-          JOIN orchestration_v2_projection_subagents AS s
-            ON s.child_thread_id = l.thread_id
-           AND s.origin = 'app_owned'
-           AND s.run_id IS NOT NULL
-          JOIN orchestration_v2_projection_runs AS pr
-            ON pr.thread_id = s.thread_id
-           AND pr.run_id = s.run_id
-          WHERE l.depth < 16
-        )
-        SELECT thread_id, run_id, provider_instance_id
-        FROM lineage
-        WHERE is_auto = 1
-        ORDER BY depth DESC
-        LIMIT 1
+          CROSS JOIN orchestration_v2_projection_runs AS r
+          LEFT JOIN thread_depths AS td
+            ON td.thread_id = r.thread_id
+          WHERE r.run_id = l.run_id
+            AND r.thread_id = l.thread_id
+            AND json_valid(r.payload_json)
+            AND (
+              json_extract(r.payload_json, '$.autoRouting') IS NOT NULL
+              OR json_extract(r.payload_json, '$.autoManagedTask') = 1
+            )
+          ORDER BY COALESCE(td.depth, 0) DESC, r.ordinal ASC
+          LIMIT 1
+        ) AS auto_root ON 1 = 1
       `.pipe(Effect.mapError(controlReadError(threadId)));
 
       const autoRootRow = rootRows[0];
-      if (autoRootRow === undefined) {
+      if (autoRootRow?.truncated === 1) {
+        return yield* controlReadError(threadId)(
+          new Error("Delegation lineage exceeded traversal limit."),
+        );
+      }
+      if (
+        autoRootRow === undefined ||
+        autoRootRow.thread_id === null ||
+        autoRootRow.run_id === null ||
+        autoRootRow.provider_instance_id === null
+      ) {
         return {
           autoRoot: null,
           active: 0,
@@ -7039,36 +7096,98 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       }
 
       const usageRows = yield* sql<{
+        readonly truncated: number;
         readonly active: number;
         readonly inRun: number;
         readonly totalRuns: number;
         readonly estimatedTokens: number;
       }>`
-        WITH RECURSIVE tree_tasks(subagent_id, child_thread_id, status, depth) AS (
-          SELECT subagent_id, child_thread_id, status, 1
+        WITH RECURSIVE root_runs(run_id) AS (
+          SELECT ${autoRootRow.run_id}
+          UNION
+          SELECT cr.run_id
+          FROM root_runs AS rr
+          CROSS JOIN orchestration_v2_projection_messages AS cm
+          CROSS JOIN orchestration_v2_projection_runs AS cr
+          WHERE cm.thread_id = ${autoRootRow.thread_id}
+            AND CASE
+              WHEN json_valid(cm.payload_json) THEN
+                json_extract(cm.payload_json, '$.delegatedCompletion.parentRunId') IS NOT NULL
+              ELSE 0
+            END
+            AND cm.run_id IS NOT NULL
+            AND json_extract(cm.payload_json, '$.delegatedCompletion.parentRunId') = rr.run_id
+            AND cr.run_id = cm.run_id
+            AND cr.thread_id = ${autoRootRow.thread_id}
+          LIMIT ${DELEGATION_LINEAGE_MAX_DEPTH + 2}
+        ),
+        tree_tasks(subagent_id, child_thread_id, status, depth, visited) AS (
+          SELECT
+            subagent_id,
+            child_thread_id,
+            status,
+            1,
+            CASE WHEN child_thread_id IS NULL THEN '' ELSE char(30) || child_thread_id || char(30) END
           FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${autoRootRow.thread_id}
-            AND run_id = ${autoRootRow.run_id}
             AND origin = 'app_owned'
+            AND run_id IN (SELECT run_id FROM root_runs)
           UNION ALL
-          SELECT s.subagent_id, s.child_thread_id, s.status, t.depth + 1
-          FROM orchestration_v2_projection_subagents AS s
-          JOIN tree_tasks AS t
-            ON s.thread_id = t.child_thread_id
-          WHERE s.origin = 'app_owned'
+          SELECT
+            s.subagent_id,
+            s.child_thread_id,
+            s.status,
+            t.depth + 1,
+            t.visited || COALESCE(s.child_thread_id, '') || char(30)
+          FROM tree_tasks AS t
+          CROSS JOIN orchestration_v2_projection_subagents AS s
+          WHERE s.thread_id = t.child_thread_id
+            AND s.origin = 'app_owned'
             AND t.child_thread_id IS NOT NULL
-            AND t.depth < 16
+            AND t.depth <= ${DELEGATION_SUBAGENT_TREE_MAX_DEPTH}
+            AND (s.child_thread_id IS NULL OR instr(t.visited, char(30) || s.child_thread_id || char(30)) = 0)
         ),
         descendant_threads(thread_id) AS (
           SELECT DISTINCT child_thread_id
           FROM tree_tasks
           WHERE child_thread_id IS NOT NULL
+        ),
+        root_provider_turns(provider_turn_id) AS (
+          SELECT pt.provider_turn_id
+          FROM root_runs AS rr
+          CROSS JOIN orchestration_v2_projection_run_attempts AS ra
+          CROSS JOIN orchestration_v2_projection_provider_turns AS pt
+          WHERE ra.thread_id = ${autoRootRow.thread_id}
+            AND ra.run_id = rr.run_id
+            AND pt.run_attempt_id = ra.attempt_id
+            AND pt.thread_id = ${autoRootRow.thread_id}
+          UNION
+          SELECT pt.provider_turn_id
+          FROM root_runs AS rr
+          CROSS JOIN orchestration_v2_projection_nodes AS n
+          CROSS JOIN orchestration_v2_projection_provider_turns AS pt
+          WHERE n.thread_id = ${autoRootRow.thread_id}
+            AND n.run_id = rr.run_id
+            AND pt.node_id = n.node_id
+            AND pt.thread_id = ${autoRootRow.thread_id}
         )
         SELECT
+          CASE
+            WHEN (SELECT COUNT(*) FROM root_runs) > ${DELEGATION_LINEAGE_MAX_DEPTH + 1}
+              OR EXISTS (SELECT 1 FROM tree_tasks WHERE depth > ${DELEGATION_SUBAGENT_TREE_MAX_DEPTH})
+            THEN 1
+            ELSE 0
+          END AS truncated,
           (SELECT COUNT(*) FROM tree_tasks WHERE status IN ('pending', 'running', 'waiting')) AS active,
           (SELECT COUNT(*) FROM tree_tasks) AS inRun,
           (
-            (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = ${autoRootRow.thread_id} AND run_id = ${autoRootRow.run_id}) +
+            (
+              SELECT COUNT(*)
+              FROM root_runs AS rr
+              CROSS JOIN orchestration_v2_projection_runs AS r
+              WHERE r.run_id = rr.run_id
+                AND r.thread_id = ${autoRootRow.thread_id}
+            ) +
             (SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id IN (SELECT thread_id FROM descendant_threads))
           ) AS totalRuns,
           (
@@ -7081,13 +7200,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   0
                 )
               )
-              FROM orchestration_v2_projection_provider_turns AS pt
-              LEFT JOIN orchestration_v2_projection_run_attempts AS ra
-                ON ra.attempt_id = pt.run_attempt_id
-              LEFT JOIN orchestration_v2_projection_nodes AS n
-                ON n.node_id = pt.node_id
-              WHERE pt.thread_id = ${autoRootRow.thread_id}
-                AND COALESCE(ra.run_id, n.run_id) = ${autoRootRow.run_id}
+              FROM root_provider_turns AS rpt
+              CROSS JOIN orchestration_v2_projection_provider_turns AS pt
+              WHERE pt.provider_turn_id = rpt.provider_turn_id
             ), 0) +
             COALESCE((
               SELECT SUM(
@@ -7105,6 +7220,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       `.pipe(Effect.mapError(controlReadError(threadId)));
 
       const usage = usageRows[0];
+      if (usage?.truncated === 1) {
+        return yield* controlReadError(threadId)(
+          new Error("Delegation tree exceeded traversal limit."),
+        );
+      }
       return {
         autoRoot: {
           threadId: ThreadId.make(autoRootRow.thread_id),

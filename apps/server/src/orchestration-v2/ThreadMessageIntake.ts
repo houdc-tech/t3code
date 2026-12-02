@@ -6,6 +6,7 @@ import {
   type AutoRoutingPreference,
   type ChatAttachment,
   type OrchestrationV2Command,
+  type ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,7 @@ import * as AutoRouter from "../autoOrchestration/AutoRouter.ts";
 import { RoutingDecisionForCommand } from "../autoOrchestration/routingDecision.ts";
 import * as ServerConfig from "../config.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
 import { isProviderSignOutPrompt } from "./CommandPolicy.ts";
@@ -128,19 +130,101 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
   return { ...command, attachments };
 });
 
-function canRoute(message: {
-  readonly text: string;
-  readonly attachments: ReadonlyArray<ChatAttachment>;
-}) {
-  return message.attachments.length === 0 && !message.text.trimStart().startsWith("/");
+const ROUTING_PREVIEW_MAX_CHARS = 4_000;
+const ROUTING_PREVIEW_MAX_BYTES = 512_000;
+
+function canRoute(message: { readonly text: string }) {
+  return !message.text.trimStart().startsWith("/");
 }
+
+function isRoutingTextAttachment(attachment: ChatAttachment) {
+  return (
+    attachment.type === "file" &&
+    (("source" in attachment && attachment.source?._tag === "pasted-text") ||
+      attachment.mimeType.startsWith("text/") ||
+      attachment.mimeType === "application/json")
+  );
+}
+
+function stripTrailingReplacementChars(text: string): string {
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 0xfffd) {
+    end -= 1;
+  }
+  return end === text.length ? text : text.slice(0, end);
+}
+
+export const readRoutingPrompt = Effect.fn("ThreadMessageIntake.readRoutingPrompt")(
+  function* (input: {
+    readonly text: string;
+    readonly attachments: ReadonlyArray<ChatAttachment>;
+  }) {
+    if (input.attachments.length === 0) {
+      return { localRoutingText: input.text, classifierText: input.text, extraInputChars: 0 };
+    }
+    const config = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const metadata: Array<string> = [];
+    const snippets: Array<string> = [];
+    let extraInputChars = 0;
+    let previewChars = 0;
+
+    for (const attachment of input.attachments) {
+      if (AttachmentClaims.attachmentIsPendingUpload(attachment)) {
+        metadata.push(attachment.name);
+        continue;
+      }
+      const filePath = resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment });
+      if (filePath === null) {
+        metadata.push(attachment.name);
+        continue;
+      }
+      const info = yield* fileSystem.stat(filePath).pipe(Effect.orElseSucceed(() => undefined));
+      const actualSize =
+        info?.type === "File" && Number.isSafeInteger(Number(info.size))
+          ? Number(info.size)
+          : undefined;
+      if (actualSize === undefined || actualSize !== attachment.sizeBytes) {
+        metadata.push(attachment.name);
+        continue;
+      }
+      metadata.push(`${attachment.name} (${actualSize} bytes)`);
+      if (!isRoutingTextAttachment(attachment)) continue;
+      extraInputChars += actualSize;
+      const remaining = ROUTING_PREVIEW_MAX_CHARS - previewChars;
+      if (remaining <= 0 || actualSize <= 0) continue;
+      const maxBytes = Math.min(actualSize, remaining * 4, ROUTING_PREVIEW_MAX_BYTES);
+      const bytes = yield* Effect.scoped(
+        fileSystem
+          .open(filePath, { flag: "r" })
+          .pipe(Effect.flatMap((file) => file.readAlloc(maxBytes))),
+      ).pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
+      if (Option.isNone(bytes)) continue;
+      const raw = stripTrailingReplacementChars(
+        new TextDecoder("utf-8", { fatal: false }).decode(bytes.value),
+      );
+      if (raw.trim().length === 0) continue;
+      const snippet = raw.slice(0, remaining);
+      previewChars += snippet.length;
+      snippets.push(snippet);
+    }
+
+    const metadataSection = metadata.length > 0 ? [`Attachments: ${metadata.join(", ")}`] : [];
+    const localRoutingText = [input.text, ...snippets]
+      .filter((section) => section.trim().length > 0)
+      .join("\n\n");
+    const classifierText = [input.text, ...metadataSection]
+      .filter((section) => section.trim().length > 0)
+      .join("\n\n");
+    return { localRoutingText, classifierText, extraInputChars };
+  },
+);
 
 function canRouteTurn(command: Extract<OrchestrationV2Command, { type: "message.dispatch" }>) {
   return (
     command.guestMessageId === undefined &&
     command.notification === undefined &&
     command.sourcePlanRef === undefined &&
-    command.context === undefined &&
     command.manualContinuationOfRunId === undefined &&
     command.restartContinuationOfRunId === undefined &&
     command.usageLimitContinuationOfRunId === undefined &&
@@ -163,6 +247,34 @@ const selectRoute = Effect.fn("ThreadMessageIntake.selectRoute")(function* (
     return yield* new AutoRouter.AutoRoutingError({ reason: "unavailable" });
 });
 
+const resolveRoutingCwd = Effect.fn("ThreadMessageIntake.resolveRoutingCwd")(function* (
+  worktreePath: string | null | undefined,
+  projectId: ProjectId,
+) {
+  if (worktreePath !== null && worktreePath !== undefined) return worktreePath;
+  const projects = yield* Effect.serviceOption(ProjectStore.ProjectStoreV2);
+  if (Option.isNone(projects)) return null;
+  return yield* projects.value.get(projectId).pipe(
+    Effect.map((project) => (Option.isSome(project) ? project.value.workspaceRoot : null)),
+    Effect.orElseSucceed(() => null),
+  );
+});
+
+function applyClaimedAttachments<
+  T extends {
+    readonly attachments: ReadonlyArray<ChatAttachment>;
+    readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  },
+>(message: T, claimed: ReadonlyArray<ChatAttachment>): T {
+  return {
+    ...message,
+    attachments: claimed,
+    ...(message.context
+      ? { context: remapComposerContextAttachments(message.context, message.attachments, claimed) }
+      : {}),
+  };
+}
+
 /**
  * `sender.managesProviders` is whether the caller holds `providers:manage`. RPC authorization
  * has already checked every command whose payload shows a provider sign-out; a queued edit
@@ -180,6 +292,7 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
   let routing: typeof RoutingDecisionForCommand.Service;
+  let preclaimed: AttachmentClaims.ClaimedAttachments | undefined;
   if (
     command.type === "message.dispatch" &&
     command.executionMode !== undefined &&
@@ -194,23 +307,43 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
       return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
     const shell = yield* threads.getThreadShell(command.threadId);
     if (shell !== null && shell.activeRunId === null && shell.pendingRuntimeRequest === null) {
-      const selection = yield* selectRoute({
-        projectId: shell.projectId,
-        preference: command.executionMode,
-        text: command.text,
-        baseline: command.modelSelection ?? shell.modelSelection,
-        runtimeMode: shell.runtimeMode,
-        ...(command.outputSchema === undefined ? {} : { hasOutputSchema: true }),
-        cwd: shell.worktreePath,
+      const dispatchCommand = command;
+      const claimResult = yield* AttachmentClaims.claimPendingAttachments({
+        threadId: dispatchCommand.threadId,
+        attachments: dispatchCommand.attachments,
       });
+      preclaimed = claimResult;
+      const selection = yield* Effect.gen(function* () {
+        const routingPrompt = yield* readRoutingPrompt({
+          text: dispatchCommand.text,
+          attachments: claimResult.attachments,
+        });
+        return yield* selectRoute({
+          projectId: shell.projectId,
+          preference: dispatchCommand.executionMode!,
+          text: dispatchCommand.text,
+          routingText: routingPrompt.localRoutingText,
+          classifierText: routingPrompt.classifierText,
+          extraInputChars: routingPrompt.extraInputChars,
+          baseline: dispatchCommand.modelSelection ?? shell.modelSelection,
+          runtimeMode: shell.runtimeMode,
+          ...(dispatchCommand.outputSchema === undefined ? {} : { hasOutputSchema: true }),
+          cwd: yield* resolveRoutingCwd(shell.worktreePath, shell.projectId),
+        });
+      }).pipe(
+        Effect.onError(() => AttachmentClaims.releaseClaimedAttachments(claimResult.claimedPaths)),
+      );
+      const claimedDispatch = applyClaimedAttachments(dispatchCommand, claimResult.attachments);
       if (selection !== undefined) {
         routing = {
-          commandIds: [command.commandId],
+          commandIds: [claimedDispatch.commandId],
           decision: selection.decision,
-          ...(command.executionMode === "multi-agent" ? { explicitMultiAgent: true } : {}),
+          ...(claimedDispatch.executionMode === "multi-agent" ? { explicitMultiAgent: true } : {}),
         };
-        const { deliveryIntent: _intent, ...request } = command;
+        const { deliveryIntent: _intent, ...request } = claimedDispatch;
         command = { ...request, modelSelection: selection.modelSelection };
+      } else {
+        command = claimedDispatch;
       }
     } else if (command.executionMode === "multi-agent") {
       return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
@@ -322,40 +455,45 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
       }
     }
   }
-  const claimed = yield* AttachmentClaims.claimPendingAttachments({
-    threadId: command.threadId,
-    attachments: command.attachments ?? [],
-  });
-  return yield* threads
-    .dispatch({
-      ...command,
-      attachments: claimed.attachments,
-      ...(command.context
-        ? {
-            context: remapComposerContextAttachments(
-              command.context,
-              command.attachments ?? [],
-              claimed.attachments,
-            ),
-          }
-        : {}),
-    })
-    .pipe(
-      Effect.provideService(RoutingDecisionForCommand, routing),
-      Effect.tap((result) =>
-        releaseUnusedClaims(
-          claimed.claimedPaths,
-          result.storedEvents.flatMap(({ event }) =>
-            event.type === "message.updated" ? event.payload.attachments : [],
-          ),
+  const claimed =
+    preclaimed ??
+    (yield* AttachmentClaims.claimPendingAttachments({
+      threadId: command.threadId,
+      attachments: command.attachments ?? [],
+    }));
+  const nextCommand: OrchestrationV2Command = preclaimed
+    ? command
+    : command.type === "message.dispatch"
+      ? applyClaimedAttachments(command, claimed.attachments)
+      : {
+          ...command,
+          attachments: claimed.attachments,
+          ...(command.context !== undefined
+            ? {
+                context: remapComposerContextAttachments(
+                  command.context,
+                  command.attachments ?? [],
+                  claimed.attachments,
+                ),
+              }
+            : {}),
+        };
+  return yield* threads.dispatch(nextCommand).pipe(
+    Effect.provideService(RoutingDecisionForCommand, routing),
+    Effect.tap((result) =>
+      releaseUnusedClaims(
+        claimed.claimedPaths,
+        result.storedEvents.flatMap(({ event }) =>
+          event.type === "message.updated" ? event.payload.attachments : [],
         ),
       ),
-      Effect.tapError((error) =>
-        dispatchWasNotAccepted(error)
-          ? AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths)
-          : Effect.void,
-      ),
-    );
+    ),
+    Effect.tapError((error) =>
+      dispatchWasNotAccepted(error)
+        ? AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths)
+        : Effect.void,
+    ),
+  );
 });
 
 export const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(function* (
@@ -382,11 +520,11 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   let input = incoming;
   let routing: typeof RoutingDecisionForCommand.Service;
+  let claimed: AttachmentClaims.ClaimedAttachments | undefined;
   yield* AttachmentClaims.validateAttachmentLimits(input.initialMessage?.attachments ?? []);
   if (
     preference === "multi-agent" &&
     (input.initialMessage === undefined ||
-      input.initialMessage.context !== undefined ||
       input.initialMessage.outputSchema !== undefined ||
       !canRoute(input.initialMessage))
   ) {
@@ -396,7 +534,6 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
     preference !== undefined &&
     preference !== "manual" &&
     input.initialMessage !== undefined &&
-    input.initialMessage.context === undefined &&
     canRoute(input.initialMessage)
   ) {
     const threads = yield* ThreadManagement.ThreadManagementService;
@@ -426,19 +563,47 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
           return yield* new AutoRouter.AutoRoutingError({ reason: "multi_requires_idle_text" });
         }
       } else {
-        const selection = yield* selectRoute({
-          projectId: input.projectId,
-          preference,
-          text: input.initialMessage.text,
-          baseline: input.modelSelection,
-          runtimeMode: input.runtimeMode,
-          ...(input.initialMessage.outputSchema === undefined ? {} : { hasOutputSchema: true }),
-          cwd:
-            existingShell?.worktreePath ??
-            (input.workspaceStrategy.type === "existing_worktree"
-              ? input.workspaceStrategy.worktreePath
-              : null),
-        });
+        const initialMessage = input.initialMessage;
+        if (initialMessage.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
+          if (input.threadId === undefined) {
+            return yield* new AttachmentClaims.AttachmentClaimError({
+              message: "Uploaded attachments need a thread id at launch.",
+            });
+          }
+          claimed = yield* AttachmentClaims.claimPendingAttachments({
+            threadId: input.threadId,
+            attachments: initialMessage.attachments,
+          });
+          input = {
+            ...input,
+            initialMessage: applyClaimedAttachments(initialMessage, claimed.attachments),
+          };
+        }
+        const preclaimedPaths = claimed?.claimedPaths ?? [];
+        const routedMessage = input.initialMessage!;
+        const selection = yield* Effect.gen(function* () {
+          const routingPrompt = yield* readRoutingPrompt({
+            text: routedMessage.text,
+            attachments: routedMessage.attachments,
+          });
+          return yield* selectRoute({
+            projectId: input.projectId,
+            preference,
+            text: routedMessage.text,
+            routingText: routingPrompt.localRoutingText,
+            classifierText: routingPrompt.classifierText,
+            extraInputChars: routingPrompt.extraInputChars,
+            baseline: input.modelSelection,
+            runtimeMode: input.runtimeMode,
+            ...(routedMessage.outputSchema === undefined ? {} : { hasOutputSchema: true }),
+            cwd: yield* resolveRoutingCwd(
+              input.workspaceStrategy.type === "existing_worktree"
+                ? input.workspaceStrategy.worktreePath
+                : null,
+              input.projectId,
+            ),
+          });
+        }).pipe(Effect.onError(() => AttachmentClaims.releaseClaimedAttachments(preclaimedPaths)));
         if (selection !== undefined) {
           input = { ...input, modelSelection: selection.modelSelection };
           routing = {
@@ -450,61 +615,51 @@ export const launchThread = Effect.fn("ThreadMessageIntake.launchThread")(functi
       }
     }
   }
-  if (!input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)) {
+  if (
+    claimed === undefined &&
+    input.initialMessage?.attachments.some(AttachmentClaims.attachmentIsPendingUpload)
+  ) {
+    if (input.threadId === undefined) {
+      return yield* new AttachmentClaims.AttachmentClaimError({
+        message: "Uploaded attachments need a thread id at launch.",
+      });
+    }
+    claimed = yield* AttachmentClaims.claimPendingAttachments({
+      threadId: input.threadId,
+      attachments: input.initialMessage.attachments,
+    });
+    input = {
+      ...input,
+      initialMessage: applyClaimedAttachments(input.initialMessage, claimed.attachments),
+    };
+  }
+  if (claimed === undefined) {
     return yield* launches
       .launch(input)
       .pipe(Effect.provideService(RoutingDecisionForCommand, routing));
   }
-  if (input.threadId === undefined) {
-    return yield* new AttachmentClaims.AttachmentClaimError({
-      message: "Uploaded attachments need a thread id at launch.",
-    });
-  }
-  const claimed = yield* AttachmentClaims.claimPendingAttachments({
-    threadId: input.threadId,
-    attachments: input.initialMessage.attachments,
-  });
-  return yield* launches
-    .launch({
-      ...input,
-      initialMessage: {
-        ...input.initialMessage,
-        attachments: claimed.attachments,
-        ...(input.initialMessage.context
-          ? {
-              context: remapComposerContextAttachments(
-                input.initialMessage.context,
-                input.initialMessage.attachments,
-                claimed.attachments,
-              ),
-            }
-          : {}),
-      },
-    })
-    .pipe(
-      Effect.tap((result) =>
-        releaseUnusedClaims(
-          claimed.claimedPaths,
-          result.projection.messages.flatMap((message) => message.attachments),
-        ),
+  const claimedPaths = claimed.claimedPaths;
+  return yield* launches.launch(input).pipe(
+    Effect.provideService(RoutingDecisionForCommand, routing),
+    Effect.tap((result) =>
+      releaseUnusedClaims(
+        claimedPaths,
+        result.projection.messages.flatMap((message) => message.attachments),
       ),
-      Effect.tapError((error) => {
-        if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
-          return AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths);
-        }
-        // Project/receipt reads precede dispatch; create-thread errors can wrap post-message reads and prove nothing alone.
-        const notAccepted =
-          error.operation === "resolve-project" ||
-          error.operation === "read-receipt" ||
-          ((error.operation === "create-thread" || error.operation === "dispatch-message") &&
-            (isOrchestratorError(error.cause) || isThreadManagementError(error.cause)) &&
-            // Projection errors under create-thread can occur after the message commit.
-            (error.operation !== "create-thread" ||
-              error.cause._tag !== "OrchestratorProjectionError") &&
-            dispatchWasNotAccepted(error.cause));
-        return notAccepted
-          ? AttachmentClaims.releaseClaimedAttachments(claimed.claimedPaths)
-          : Effect.void;
-      }),
-    );
+    ),
+    Effect.tapError((error) => {
+      if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
+        return AttachmentClaims.releaseClaimedAttachments(claimedPaths);
+      }
+      const notAccepted =
+        error.initialMessageNotAccepted === true ||
+        ((error.operation === "create-thread" || error.operation === "dispatch-message") &&
+          error.initialMessageNotAccepted !== false &&
+          (isOrchestratorError(error.cause) || isThreadManagementError(error.cause)) &&
+          (error.operation !== "create-thread" ||
+            error.cause._tag !== "OrchestratorProjectionError") &&
+          dispatchWasNotAccepted(error.cause));
+      return notAccepted ? AttachmentClaims.releaseClaimedAttachments(claimedPaths) : Effect.void;
+    }),
+  );
 });

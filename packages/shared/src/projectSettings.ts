@@ -7,7 +7,6 @@ import {
   type McpServers,
   type ModelSelection,
   type ServerSettingsPatch,
-  type ExecutionMode,
   mergeAutoOrchestrationSettings,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
@@ -67,14 +66,6 @@ export function usesAutoRoutingByDefault(
 ) {
   const routing = autoRoutingSettingsForProject(settings, projectId);
   return routing?.enabled === true && routing.defaultExecutionMode !== "manual";
-}
-
-export function nextExecutionMode(mode: ExecutionMode, supportsMultiAgent: boolean): ExecutionMode {
-  return mode === "manual"
-    ? "auto"
-    : mode === "auto" && supportsMultiAgent
-      ? "multi-agent"
-      : "manual";
 }
 
 export function hasProjectSettingsOverrides(

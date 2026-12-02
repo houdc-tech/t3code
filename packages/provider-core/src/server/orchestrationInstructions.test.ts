@@ -1,10 +1,14 @@
 import { assert, describe, it } from "@effect/vitest";
 
 import {
+  T3_CODE_COLLABORATION_OFF_INSTRUCTIONS,
+  T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+  T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
+  t3CollaborationInstructions,
   t3OrchestrationPrompt,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -103,5 +107,155 @@ describe("T3 device instructions", () => {
     assert.include(withProxy, "including `delegate_task`");
     assert.include(withProxy, "tool_call({ name, arguments })");
     assert.notInclude(t3AcpPromptWithInstructions({ prompt: "Hi.", state }), "tool_call(");
+  });
+
+  it("adds cross-provider and multi-agent collaboration guidance only when active", () => {
+    assert.isUndefined(t3CollaborationInstructions(undefined));
+    assert.equal(
+      t3CollaborationInstructions("cross-provider"),
+      T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS,
+    );
+    assert.equal(t3CollaborationInstructions("multi-agent"), T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS);
+
+    assert.equal(t3OrchestrationSystemPrompt(true, false), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
+    assert.include(
+      t3OrchestrationSystemPrompt(true, false, "cross-provider") ?? "",
+      T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS,
+    );
+    assert.include(
+      t3OrchestrationSystemPrompt(true, false, "multi-agent") ?? "",
+      T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS,
+    );
+
+    const baseState = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+    } as const;
+    assert.notInclude(
+      t3AcpPromptWithInstructions({ prompt: "Simple fix.", state: baseState }),
+      "Cross-provider orchestration",
+    );
+    const crossAcp = t3AcpPromptWithInstructions({
+      prompt: "Delegate across providers.",
+      state: { ...baseState, collaborationMode: "cross-provider" },
+      previousState: baseState,
+    });
+    assert.include(crossAcp, T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS);
+
+    const promptFirst = t3OrchestrationPrompt({
+      prompt: "Coordinate.",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      orchestrationDelivered: true,
+      deviceInstructionsDelivered: false,
+      collaborationMode: "multi-agent",
+      deliveredCollaborationMode: undefined,
+    });
+    assert.include(promptFirst, T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS);
+    assert.notInclude(promptFirst, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
+    assert.equal(
+      t3OrchestrationPrompt({
+        prompt: "Follow up.",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        orchestrationDelivered: true,
+        deviceInstructionsDelivered: false,
+        collaborationMode: "multi-agent",
+        deliveredCollaborationMode: "multi-agent",
+      }),
+      "Follow up.",
+    );
+
+    // Review policy guidance appears for always, when-writing, and off.
+    assert.include(
+      t3CollaborationInstructions("multi-agent", { mode: "always", maxReviewRounds: 2 }) ?? "",
+      "always obtain an independent verification/review before answering (up to 2 review round(s))",
+    );
+    assert.include(
+      t3CollaborationInstructions("cross-provider", { mode: "when-writing", maxReviewRounds: 2 }) ??
+        "",
+      "when changes modify files or touch complex logic (up to 2 review round(s))",
+    );
+    assert.include(
+      t3CollaborationInstructions("multi-agent", { mode: "off", maxReviewRounds: 1 }) ?? "",
+      "do not spawn an extra independent review step",
+    );
+
+    // Switching from Lead to Manual injects direct-execution notice once in ACP and prompt providers.
+    const acpLeadState = {
+      ...baseState,
+      collaborationMode: "multi-agent" as const,
+      reviewPolicy: { mode: "always" as const, maxReviewRounds: 2 },
+    };
+    const acpReviewChanged = t3AcpPromptWithInstructions({
+      prompt: "Continue.",
+      state: {
+        ...acpLeadState,
+        reviewPolicy: { mode: "off", maxReviewRounds: 2 },
+      },
+      previousState: acpLeadState,
+    });
+    assert.include(acpReviewChanged, "do not spawn an extra independent review step");
+
+    const acpBackToManual = t3AcpPromptWithInstructions({
+      prompt: "Answer directly.",
+      state: baseState,
+      previousState: acpLeadState,
+    });
+    assert.include(acpBackToManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Still manual.",
+        state: baseState,
+        previousState: baseState,
+      }),
+      "Still manual.",
+    );
+
+    const promptBackToManual = t3OrchestrationPrompt({
+      prompt: "Answer directly.",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      orchestrationDelivered: true,
+      deviceInstructionsDelivered: false,
+      collaborationMode: undefined,
+      deliveredCollaborationMode: "cross-provider",
+      reviewPolicy: undefined,
+      deliveredReviewPolicy: { mode: "always", maxReviewRounds: 2 },
+    });
+    assert.include(promptBackToManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+    assert.equal(
+      t3OrchestrationPrompt({
+        prompt: "Still manual.",
+        hasT3Mcp: true,
+        hasDeviceTools: false,
+        orchestrationDelivered: true,
+        deviceInstructionsDelivered: false,
+        collaborationMode: undefined,
+        deliveredCollaborationMode: undefined,
+      }),
+      "Still manual.",
+    );
+
+    // Resumed or compacted native sessions with unknown prior collaboration state still retract Lead instructions once.
+    const acpRetractedUnknown = t3AcpPromptWithInstructions({
+      prompt: "Resumed in manual.",
+      state: baseState,
+      retractCollaborationIfOff: true,
+    });
+    assert.include(acpRetractedUnknown, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+    const promptRetractedUnknown = t3OrchestrationPrompt({
+      prompt: "Resumed in manual.",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      orchestrationDelivered: true,
+      deviceInstructionsDelivered: false,
+      collaborationMode: undefined,
+      deliveredCollaborationMode: undefined,
+      collaborationUnknown: true,
+    });
+    assert.include(promptRetractedUnknown, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
   });
 });

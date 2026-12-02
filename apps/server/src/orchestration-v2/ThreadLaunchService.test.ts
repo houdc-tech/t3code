@@ -5849,3 +5849,328 @@ it.effect("rejects whitespace-only DAG worker summaries instead of publishing", 
     }).pipe(Effect.provide(dependencies), Effect.provideService(AutoRouter.AutoRouter, router));
   }).pipe(Effect.provide(NodeServices.layer));
 });
+
+it.effect(
+  "preserves attachments and context on AutoStartupFallback and inherits Lead autoRouting on delegatedCompletion continuations",
+  () => {
+    const seenSelections: Array<Parameters<AutoRouter.AutoRouter["Service"]["select"]>[0]> = [];
+    const router = AutoRouter.AutoRouter.of({
+      select: (selection) => {
+        seenSelections.push(selection);
+        return Effect.succeed({
+          modelSelection:
+            selection.startupFallbackFrom === undefined ? modelSelection : claudeModelSelection,
+          decision:
+            selection.startupFallbackFrom === undefined
+              ? {
+                  taskType: "code_edit",
+                  mode: "multi-agent",
+                  strategy: "lead",
+                  reason: "lead_model",
+                }
+              : { taskType: "code_edit", reason: "startup_fallback" },
+        });
+      },
+    });
+    const harness = makeHarness({ adapters: [adapter, claudeAdapter] });
+    const layerFiles = ServerConfig.layerTest(process.cwd(), {
+      prefix: "t3-fallback-attachments-",
+    }).pipe(Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+    const layer = AutoStartupFallback.layer.pipe(
+      Layer.provideMerge(Layer.mergeAll(harness.layer, harness.layerOrchestrator, layerFiles)),
+      Layer.provideMerge(Layer.succeed(AutoRouter.AutoRouter, router)),
+    );
+    return Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const events = yield* EventSink.EventSinkV2;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+
+      const pendingId = ChatAttachmentId.make(createPendingAttachmentId("txt"));
+      const body = "Please fix the auth regression.";
+      const attachment = {
+        type: "file" as const,
+        id: pendingId,
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: Buffer.byteLength(body),
+      };
+      yield* fileSystem.writeFileString(
+        resolveAttachmentPath({
+          attachmentsDir: config.attachmentsDir,
+          attachment,
+        })!,
+        body,
+      );
+      const context = {
+        version: 1 as const,
+        records: [
+          {
+            version: 1 as const,
+            contextId: ComposerContextId.make("ctx-fallback"),
+            kind: "file" as const,
+            label: "notes.txt",
+            attachmentId: pendingId,
+            name: "notes.txt",
+            mimeType: "text/plain",
+            sizeBytes: Buffer.byteLength(body),
+          },
+        ],
+      };
+
+      const launched = yield* ThreadMessageIntake.launchThread({
+        ...launchInput({
+          command: "command:launch:fallback-attach",
+          thread: "thread:launch:fallback-attach",
+          message: "[notes.txt](t3-context://v1/file/ctx-fallback)\nFix it",
+        }),
+        executionMode: "auto",
+        initialMessage: {
+          messageId: MessageId.make("msg:launch:fallback-attach"),
+          text: "[notes.txt](t3-context://v1/file/ctx-fallback)\nFix it",
+          context,
+          attachments: [attachment],
+        },
+      });
+      const leadRun = launched.projection.runs[0]!;
+      const from = threads
+        .streamStoredEventsFrom({ threadId: launched.threadId })
+        .pipe(Stream.map((record) => record.event));
+      const ended = yield* DateTime.now;
+      yield* events.write({
+        commandId: CommandId.make("fixture:fallback-attach-fail"),
+        events: [
+          {
+            id: EventId.make("fixture:fallback-attach-fail"),
+            threadId: launched.threadId,
+            runId: leadRun.id,
+            occurredAt: ended,
+            type: "run.updated",
+            payload: {
+              ...leadRun,
+              status: "failed",
+              startedAt: null,
+              completedAt: ended,
+              autoStartupFailure: true,
+            },
+          },
+        ],
+      });
+      const switched = Option.getOrThrow(
+        yield* from.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.created" &&
+              event.payload.autoRouting?.previousRunId === leadRun.id,
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (switched.type !== "run.created") {
+        return yield* Effect.die("Expected fallback run");
+      }
+      const proj = yield* threads.getThreadProjection(launched.threadId);
+      const fallbackMsg = proj.messages.find(
+        (message) => message.id === switched.payload.userMessageId,
+      );
+      assert.lengthOf(fallbackMsg?.attachments ?? [], 1);
+      assert.isDefined(fallbackMsg?.context);
+      assert.isDefined(
+        seenSelections.find(
+          (s) => s.startupFallbackFrom !== undefined && s.extraInputChars === body.length,
+        ),
+      );
+
+      // Server delegatedCompletion continuation on Lead thread inherits Lead autoRouting.
+      const completedLeadAt = yield* DateTime.now;
+      const contMessageId = MessageId.make("msg:lead-delegated-cont");
+      yield* events.write({
+        commandId: CommandId.make("fixture:complete-lead-for-cont"),
+        events: [
+          {
+            id: EventId.make("fixture:complete-lead-for-cont"),
+            threadId: launched.threadId,
+            runId: switched.payload.id,
+            occurredAt: completedLeadAt,
+            type: "run.updated",
+            payload: {
+              ...switched.payload,
+              status: "completed",
+              startedAt: completedLeadAt,
+              completedAt: completedLeadAt,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: {
+                  generation: 1,
+                  messageId: contMessageId,
+                  taskIds: [],
+                },
+              },
+            },
+          },
+        ],
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:lead-delegated-cont"),
+        threadId: launched.threadId,
+        messageId: contMessageId,
+        text: "Subagent finished.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        delegatedCompletion: {
+          parentRunId: switched.payload.id,
+          generation: 1,
+          taskIds: [],
+        },
+      });
+      const afterCont = yield* threads.getThreadProjection(launched.threadId);
+      const contRun = afterCont.runs.find((run) => run.userMessageId === contMessageId);
+      assert.deepEqual(contRun?.autoRouting, switched.payload.autoRouting);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "marks initialMessageNotAccepted accurately on post-commit resolve-project failures and nonempty thread reuse rejections",
+  () =>
+    Effect.gen(function* () {
+      const layerFiles = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-launch-cleanup-",
+      }).pipe(Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))));
+
+      // Reused non-empty thread rejection deletes copied attachments.
+      const reuseHarness = makeHarness();
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+
+        const existingThreadId = ThreadId.make("thread:launch-nonempty-reuse");
+        yield* launches.launch(
+          launchInput({
+            command: "command:launch:nonempty-seed",
+            thread: existingThreadId,
+            message: "Existing message",
+          }),
+        );
+        const pendingDropId = ChatAttachmentId.make(createPendingAttachmentId("txt"));
+        const dropBody = "temporary upload";
+        yield* fileSystem.writeFileString(
+          resolveAttachmentPath({
+            attachmentsDir: config.attachmentsDir,
+            attachment: {
+              type: "file",
+              id: pendingDropId,
+              name: "drop.txt",
+              mimeType: "text/plain",
+              sizeBytes: Buffer.byteLength(dropBody),
+            },
+          })!,
+          dropBody,
+        );
+        const reuseError = yield* ThreadMessageIntake.launchThread({
+          ...launchInput({
+            command: "command:launch:nonempty-reject",
+            thread: existingThreadId,
+          }),
+          reuseExistingThread: true,
+          initialMessage: {
+            messageId: MessageId.make("msg:nonempty-reject"),
+            text: "Rejected reuse",
+            attachments: [
+              {
+                type: "file",
+                id: pendingDropId,
+                name: "drop.txt",
+                mimeType: "text/plain",
+                sizeBytes: Buffer.byteLength(dropBody),
+              },
+            ],
+          },
+        }).pipe(Effect.flip);
+        if (reuseError._tag !== "ThreadLaunchError") {
+          assert.fail(`expected ThreadLaunchError, got ${reuseError._tag}`);
+        }
+        assert.equal(reuseError.operation, "update-thread");
+        assert.isTrue(reuseError.initialMessageNotAccepted);
+        const entries = yield* fileSystem.readDirectory(config.attachmentsDir);
+        assert.deepEqual(
+          entries.filter((name) => name.includes("launch-nonempty-reuse")),
+          [],
+        );
+        assert.equal((yield* threads.getThreadProjection(existingThreadId)).messages.length, 1);
+      }).pipe(Effect.provide(Layer.mergeAll(reuseHarness.layer, layerFiles)));
+
+      // Post-commit resolve-project failure retains attachments still referenced by the committed message.
+      const postCommitHarness = makeHarness({
+        dispatch: (command, dispatch) =>
+          command.type === "thread.create"
+            ? dispatch({ ...command, projectId: otherProjectId })
+            : dispatch(command),
+      });
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+
+        const keepThreadId = ThreadId.make("thread:launch-post-commit-resolve-error");
+        const pendingKeepId = ChatAttachmentId.make(createPendingAttachmentId("txt"));
+        const keepBody = "committed attachment";
+        yield* fileSystem.writeFileString(
+          resolveAttachmentPath({
+            attachmentsDir: config.attachmentsDir,
+            attachment: {
+              type: "file",
+              id: pendingKeepId,
+              name: "keep.txt",
+              mimeType: "text/plain",
+              sizeBytes: Buffer.byteLength(keepBody),
+            },
+          })!,
+          keepBody,
+        );
+        const postCommitError = yield* ThreadMessageIntake.launchThread({
+          ...launchInput({
+            command: "command:launch:post-commit-resolve-error",
+            thread: keepThreadId,
+          }),
+          initialMessage: {
+            messageId: MessageId.make("msg:post-commit-resolve-error"),
+            text: "Committed before shell check failed",
+            attachments: [
+              {
+                type: "file",
+                id: pendingKeepId,
+                name: "keep.txt",
+                mimeType: "text/plain",
+                sizeBytes: Buffer.byteLength(keepBody),
+              },
+            ],
+          },
+        }).pipe(Effect.flip);
+        if (postCommitError._tag !== "ThreadLaunchError") {
+          assert.fail(`expected ThreadLaunchError, got ${postCommitError._tag}`);
+        }
+        assert.equal(postCommitError.operation, "resolve-project");
+        assert.isFalse(postCommitError.initialMessageNotAccepted);
+        const committed = yield* threads.getThreadProjection(keepThreadId);
+        assert.equal(committed.messages.length, 1);
+        const savedAttachment = committed.messages[0]?.attachments[0];
+        assert.isDefined(savedAttachment);
+        assert.isTrue(
+          yield* fileSystem.exists(
+            resolveAttachmentPath({
+              attachmentsDir: config.attachmentsDir,
+              attachment: savedAttachment!,
+            })!,
+          ),
+        );
+      }).pipe(Effect.provide(Layer.mergeAll(postCommitHarness.layer, layerFiles)));
+    }),
+);

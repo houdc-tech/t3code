@@ -1,4 +1,6 @@
 import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   GUEST_MESSAGE_MAX_LENGTH,
   GUEST_HISTORY_ROUTE,
   GUEST_NAME_MAX_LENGTH,
@@ -296,9 +298,11 @@ function GuestSession({ shareId }: { readonly shareId: string }) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- opens the guest EventSource stream and closes it on cleanup
   useEffect(() => {
-    const source = new EventSource(
-      `${GUEST_ROUTE_PREFIX}/stream?${GUEST_SHARE_PARAM}=${encodeURIComponent(shareId)}`,
-    );
+    const params = new URLSearchParams({
+      [GUEST_SHARE_PARAM]: shareId,
+      [CLIENT_CAPABILITIES_QUERY_PARAM]: AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+    });
+    const source = new EventSource(`${GUEST_ROUTE_PREFIX}/stream?${params.toString()}`);
     source.addEventListener("message", (message) => {
       const event = parseGuestStreamEvent(message.data);
       if (event === null) return;

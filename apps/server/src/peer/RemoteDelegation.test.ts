@@ -953,6 +953,7 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
 const seedParent = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
   parentModelSelection: ModelSelection = modelSelection,
+  options?: { readonly autoRouting?: OrchestrationV2Run["autoRouting"] },
 ) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
@@ -1050,6 +1051,7 @@ const seedParent = (
             completedAt: null,
             checkpointId: null,
             contextHandoffId: null,
+            ...(options?.autoRouting === undefined ? {} : { autoRouting: options.autoRouting }),
           },
         },
       ],
@@ -3100,4 +3102,42 @@ it.effect("cancelling a queued follow-up task there cancels only its own run", (
       expect(resumed.runs.find((run) => run.id === queuedSent.runId)?.status).toBe("cancelled");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "rejects linked-environment delegation from an Auto Orchestration Lead run before launching remotely",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a, modelSelection, {
+          autoRouting: {
+            mode: "multi-agent",
+            strategy: "lead",
+            taskType: "code_edit",
+            reason: "task_preference",
+          },
+        });
+
+        const result = yield* a.call("delegate_task", {
+          task: "Run on the box from a Lead run.",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+        });
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result.content)).toContain("invalid_request");
+        expect(yield* Ref.get(thread.launchedWith)).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

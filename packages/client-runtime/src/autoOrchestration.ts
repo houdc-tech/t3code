@@ -3,11 +3,17 @@ import type {
   AutoGraphSummaryTask,
   AutoOrchestrationTaskType,
   AutoRoutingDecision,
+  EnvironmentId,
+  ExecutionEnvironmentCapabilities,
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
+  ProviderInstanceId,
   RunId,
+  ServerProvider,
+  ServerSettings,
 } from "@t3tools/contracts";
 import type { AutoSideEffectTurnItem } from "@t3tools/shared/autoSideEffectGuard";
+import { resolveSelectableModel } from "@t3tools/shared/model";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -25,6 +31,7 @@ export function isAutoGraphTerminalPhase(phase: AutoGraphSummary["phase"]): bool
 
 const ROUTING_REASON_LABELS: Readonly<Record<AutoRoutingDecision["reason"], string>> = {
   current_model: msg("Kept the current model"),
+  lead_model: msg("Selected as Multi-Agent lead model"),
   task_preference: msg("Matched configured task preference"),
   provider_priority: msg("Selected by provider priority"),
   quota_fallback: msg("Switched due to quota or cooldown"),
@@ -166,4 +173,163 @@ export function deriveAutoRunAuditChain(
   }
 
   return [...chain].reverse();
+}
+
+/**
+ * Whether an environment supports Multi-Agent for the given project (or overall when omitted).
+ * Legacy servers advertise only `multiAgentRouting` and reject projects with tracked folders.
+ */
+export function supportsMultiAgentRouting(
+  capabilities: ExecutionEnvironmentCapabilities | null | undefined,
+  project?: { readonly trackedFolders?: ReadonlyArray<unknown> | undefined } | null,
+): boolean {
+  if (capabilities?.leadMultiAgentRouting === true) return true;
+  return capabilities?.multiAgentRouting === true && (project?.trackedFolders?.length ?? 0) === 0;
+}
+
+/** Whether an environment supports Lead Multi-Agent routing (picking an agent lead vs planner). */
+export function supportsLeadMultiAgentRouting(
+  capabilities: ExecutionEnvironmentCapabilities | null | undefined,
+): boolean {
+  return capabilities?.leadMultiAgentRouting === true;
+}
+
+export interface ScopedAutoOrchestrationTarget {
+  readonly environmentId: EnvironmentId;
+  readonly capabilities: ExecutionEnvironmentCapabilities | null | undefined;
+  readonly settings: Pick<ServerSettings, "autoOrchestration" | "textGenerators">;
+}
+
+export type LeadModelIneligibilityReason = "unsupported_mcp" | "unavailable";
+
+export type ScopedLeadProviderSnapshot = Pick<ServerProvider, "instanceId" | "supportsMcpTools"> & {
+  readonly driver?: ServerProvider["driver"] | undefined;
+  readonly models?:
+    | ReadonlyArray<{
+        readonly slug: string;
+        readonly name?: string | undefined;
+        readonly aliases?: ReadonlyArray<string> | undefined;
+      }>
+    | undefined;
+};
+
+/**
+ * Explains why `instanceId` (and optional `model`) cannot lead Multi-Agent runs across Lead
+ * targets in scope (standalone text generator, `supportsMcpTools === false`, or absent from a
+ * loaded Lead catalog).
+ */
+export function getLeadModelIneligibilityReason(input: {
+  readonly targets: ReadonlyArray<ScopedAutoOrchestrationTarget>;
+  readonly providersByEnvironment: ReadonlyMap<
+    EnvironmentId,
+    ReadonlyArray<ScopedLeadProviderSnapshot>
+  >;
+  readonly instanceId: ProviderInstanceId;
+  readonly model?: string | undefined;
+  readonly referenceTextGenerators?: Readonly<Record<string, unknown>> | undefined;
+}): LeadModelIneligibilityReason | null {
+  const leadTargets = input.targets.filter((target) =>
+    supportsLeadMultiAgentRouting(target.capabilities),
+  );
+  if (leadTargets.length === 0) return null;
+  if (
+    input.referenceTextGenerators !== undefined &&
+    Object.hasOwn(input.referenceTextGenerators, input.instanceId)
+  ) {
+    return "unsupported_mcp";
+  }
+  for (const target of leadTargets) {
+    if (Object.hasOwn(target.settings.textGenerators, input.instanceId)) {
+      return "unsupported_mcp";
+    }
+    const targetProviders = input.providersByEnvironment.get(target.environmentId);
+    if (
+      targetProviders?.some(
+        (provider) =>
+          provider.instanceId === input.instanceId && provider.supportsMcpTools === false,
+      ) === true
+    ) {
+      return "unsupported_mcp";
+    }
+  }
+  for (const target of leadTargets) {
+    const targetProviders = input.providersByEnvironment.get(target.environmentId);
+    if (targetProviders === undefined || targetProviders.length === 0) continue;
+    const match = targetProviders.find((provider) => provider.instanceId === input.instanceId);
+    if (!match) {
+      return "unavailable";
+    }
+    if (input.model !== undefined && match.models !== undefined) {
+      const selectableOptions = match.models.map((candidate) => ({
+        slug: candidate.slug,
+        name: candidate.name ?? candidate.slug,
+        ...(candidate.aliases === undefined ? {} : { aliases: candidate.aliases }),
+      }));
+      const resolved =
+        match.driver !== undefined
+          ? resolveSelectableModel(match.driver, input.model, selectableOptions)
+          : null;
+      const targetSlug = resolved ?? input.model;
+      if (!match.models.some((candidate) => candidate.slug === targetSlug)) {
+        return "unavailable";
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * True when any Lead-capable target in scope cannot use `instanceId` (and optional `model`) as
+ * a Multi-Agent lead.
+ */
+export function isLeadModelIneligibleForTargets(input: {
+  readonly targets: ReadonlyArray<ScopedAutoOrchestrationTarget>;
+  readonly providersByEnvironment: ReadonlyMap<
+    EnvironmentId,
+    ReadonlyArray<ScopedLeadProviderSnapshot>
+  >;
+  readonly instanceId: ProviderInstanceId;
+  readonly model?: string | undefined;
+  readonly referenceTextGenerators?: Readonly<Record<string, unknown>> | undefined;
+}): boolean {
+  return getLeadModelIneligibilityReason(input) !== null;
+}
+
+/**
+ * Explains why any Lead-capable target in scope cannot run its already-saved Lead model
+ * (standalone text generator, `supportsMcpTools === false`, or absent from its loaded catalog).
+ */
+export function getSavedLeadSelectionIneligibilityReason(input: {
+  readonly targets: ReadonlyArray<ScopedAutoOrchestrationTarget>;
+  readonly providersByEnvironment: ReadonlyMap<
+    EnvironmentId,
+    ReadonlyArray<ScopedLeadProviderSnapshot>
+  >;
+}): LeadModelIneligibilityReason | null {
+  let unavailable = false;
+  for (const target of input.targets) {
+    if (!supportsLeadMultiAgentRouting(target.capabilities)) continue;
+    const selection = target.settings.autoOrchestration.plannerModelSelection;
+    if (selection === undefined) continue;
+    const reason = getLeadModelIneligibilityReason({
+      targets: [target],
+      providersByEnvironment: input.providersByEnvironment,
+      instanceId: selection.instanceId,
+      model: selection.model,
+    });
+    if (reason === "unsupported_mcp") return "unsupported_mcp";
+    if (reason === "unavailable") unavailable = true;
+  }
+  return unavailable ? "unavailable" : null;
+}
+
+/** True when any Lead-capable target in scope already saved an ineligible Lead model. */
+export function hasIneligibleSavedLeadSelection(input: {
+  readonly targets: ReadonlyArray<ScopedAutoOrchestrationTarget>;
+  readonly providersByEnvironment: ReadonlyMap<
+    EnvironmentId,
+    ReadonlyArray<ScopedLeadProviderSnapshot>
+  >;
+}): boolean {
+  return getSavedLeadSelectionIneligibilityReason(input) !== null;
 }

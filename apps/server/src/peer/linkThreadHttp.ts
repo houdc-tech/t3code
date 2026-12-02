@@ -1,4 +1,5 @@
 import {
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
@@ -21,6 +22,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { parseWireClientCapabilities } from "../orchestration-v2/WireProjection.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
 
@@ -99,9 +101,13 @@ const streamRoute = HttpRouter.add(
   Effect.gen(function* () {
     const admitted = yield* admitLink;
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const wireClient = parseWireClientCapabilities(
+      admitted.params.get(CLIENT_CAPABILITIES_QUERY_PARAM),
+    );
     const items = yield* subscribeOrchestrationV2Thread({
       threadId: admitted.threadId,
       acceptBoundedSnapshot: true,
+      wireClient,
     }).pipe(Effect.option);
     if (items._tag === "None") return refusal(500, "thread_read_failed");
     return withLinkExpiry(

@@ -84,6 +84,10 @@ import {
   registerXAiBackgroundTaskTracking,
 } from "@t3tools/provider-grok/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import {
+  T3_CODE_COLLABORATION_OFF_INSTRUCTIONS,
+  T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -14609,6 +14613,149 @@ describe("AcpAdapterV2", () => {
         );
         assert.notInclude(prompts.at(-1) ?? "", "external_mcp_app_item-1");
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live("retracts Lead instructions in ACP after compaction and on resumed native sessions", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* bundledMockAgentPath;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const instanceId = ProviderInstanceId.make("acp-test-collab-retract");
+      const threadId = ThreadId.make("thread-acp-collab-retract");
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-acp-collab-retract"),
+        threadId,
+        providerSessionId: "provider-session-acp-collab-retract",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer synthetic-acp-token",
+        browserToolsAvailable: true,
+      });
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      const prompts: Array<string> = [];
+      const makeCollabAdapter = () =>
+        makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdateHandler = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: (payload, promptOptions) =>
+                  Effect.gen(function* () {
+                    prompts.push(
+                      payload.prompt
+                        .flatMap((block) => (block.type === "text" ? [block.text] : []))
+                        .join("\n"),
+                    );
+                    if (promptOptions?.dispatched) {
+                      yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+
+      const manualPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const leadPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+        orchestrationCollaboration: "multi-agent",
+        orchestrationReviewPolicy: { mode: "always", maxReviewRounds: 2 },
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+
+      const adapter1 = yield* makeCollabAdapter();
+      const runtime1 = yield* adapter1.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-collab-retract-1"),
+        modelSelection,
+        runtimePolicy: manualPolicy,
+      });
+      const providerThread = yield* runtime1.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy: manualPolicy,
+      });
+      const sessionId = providerThread.nativeThreadRef?.nativeId;
+      if (sessionId == null) return assert.fail("expected native session id");
+
+      const send = (
+        runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        ordinal: number,
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        nativeThreadHasTurns?: boolean,
+      ) =>
+        Effect.gen(function* () {
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+              ordinal,
+              messageText: `ACP Turn ${ordinal}`,
+            }),
+            ...(nativeThreadHasTurns === undefined ? {} : { nativeThreadHasTurns }),
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          return prompts.at(-1) ?? "";
+        });
+
+      // Fresh turn-1 Manual omits retraction.
+      const freshManual = yield* send(runtime1, 1, manualPolicy, false);
+      assert.notInclude(freshManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+      // Lead turn delivers Lead collaboration instructions, then compaction precedes Manual turn.
+      const leadPrompt = yield* send(runtime1, 2, leadPolicy);
+      assert.include(leadPrompt, T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS.trim());
+      yield* sessionUpdateHandler!({
+        sessionId,
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "compact-collab-retract",
+          status: "completed",
+        },
+      });
+      const postCompactManual = yield* send(runtime1, 3, manualPolicy);
+      assert.include(postCompactManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+      const followUpManual = yield* send(runtime1, 4, manualPolicy);
+      assert.notInclude(followUpManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+
+      // Simulated restart with empty instruction delivery state on existing native conversation.
+      const adapter2 = yield* makeCollabAdapter();
+      const runtime2 = yield* adapter2.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-collab-retract-2"),
+        modelSelection,
+        runtimePolicy: manualPolicy,
+      });
+      const resumedManual = yield* send(runtime2, 5, manualPolicy, true);
+      assert.include(resumedManual, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+      const resumedFollowUp = yield* send(runtime2, 6, manualPolicy, true);
+      assert.notInclude(resumedFollowUp, T3_CODE_COLLABORATION_OFF_INSTRUCTIONS);
+    }).pipe(Effect.provide(layerTest)),
   );
 });
 

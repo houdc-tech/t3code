@@ -11,6 +11,7 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  type AutoRoutingDecision,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -79,7 +80,7 @@ const layerTest = Layer.mergeAll(
 );
 
 /** A parent thread whose run is live, as when its agent calls delegate_task. */
-const seedLiveParent = (name: string) =>
+const seedLiveParent = (name: string, options?: { readonly autoRouting?: AutoRoutingDecision }) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -181,6 +182,7 @@ const seedLiveParent = (name: string) =>
             completedAt: null,
             checkpointId: null,
             contextHandoffId: null,
+            ...(options?.autoRouting === undefined ? {} : { autoRouting: options.autoRouting }),
           },
         },
       ],
@@ -420,5 +422,131 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(offered.length, 1);
       assert.equal(offered[0]?.threadId, parent.threadId);
     }),
+  );
+
+  it.effect(
+    "rejects delegated_task.remote.request inside an Auto Orchestration run and its local child lineage",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const parent = yield* seedLiveParent("auto-lead", {
+          autoRouting: {
+            mode: "multi-agent",
+            strategy: "lead",
+            taskType: "code_edit",
+            reason: "task_preference",
+          },
+        });
+
+        const directRejected = yield* orchestrator
+          .dispatch({
+            type: "delegated_task.remote.request",
+            commandId: CommandId.make("command:remote-delegate:auto-lead-direct"),
+            parentThreadId: parent.threadId,
+            parentRunId: parent.runId,
+            parentNodeId: parent.rootNodeId,
+            task: "Try delegating from Lead root.",
+            driver: ProviderDriverKind.make("remote"),
+            modelSelection,
+            remoteChild,
+            completionWake: "always",
+          })
+          .pipe(Effect.flip);
+        assert.equal(directRejected._tag, "OrchestratorDispatchError");
+
+        const localChildDispatched = yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("command:local-delegate:auto-lead-child"),
+          parentThreadId: parent.threadId,
+          parentRunId: parent.runId,
+          parentNodeId: parent.rootNodeId,
+          task: "Work locally first.",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const subagentEvent = localChildDispatched.storedEvents.find(
+          (stored) => stored.event.type === "subagent.updated",
+        );
+        const childThreadId =
+          subagentEvent?.event.type === "subagent.updated"
+            ? subagentEvent.event.payload.childThreadId
+            : null;
+        assert.isNotNull(childThreadId);
+
+        const childProjection = yield* orchestrator.getThreadProjection(childThreadId!);
+        const childRun = childProjection.runs[0]!;
+        const childRootNodeId = childRun.rootNodeId ?? NodeId.make("node:auto-lead-child:root");
+        const childProviderThreadId =
+          childRun.providerThreadId ?? ProviderThreadId.make("provider-thread:auto-lead-child");
+        yield* sink.write({
+          commandId: CommandId.make("command:seed:auto-lead-child"),
+          events: [
+            {
+              id: EventId.make("event:seed-node:auto-lead-child"),
+              type: "node.updated",
+              threadId: childThreadId!,
+              runId: childRun.id,
+              nodeId: childRootNodeId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: childRootNodeId,
+                threadId: childThreadId!,
+                runId: childRun.id,
+                parentNodeId: null,
+                rootNodeId: childRootNodeId,
+                kind: "root_turn",
+                status: "running",
+                countsForRun: true,
+                providerThreadId: childProviderThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+            {
+              id: EventId.make("event:seed-run:auto-lead-child"),
+              type: "run.updated",
+              threadId: childThreadId!,
+              runId: childRun.id,
+              nodeId: childRootNodeId,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                ...childRun,
+                providerThreadId: childProviderThreadId,
+                rootNodeId: childRootNodeId,
+                status: "running",
+                startedAt: childRun.startedAt ?? now,
+              },
+            },
+          ],
+        });
+
+        const childRejected = yield* orchestrator
+          .dispatch({
+            type: "delegated_task.remote.request",
+            commandId: CommandId.make("command:remote-delegate:auto-lead-child"),
+            parentThreadId: childThreadId!,
+            parentRunId: childRun.id,
+            parentNodeId: childRootNodeId,
+            task: "Try delegating from Lead descendant.",
+            driver: ProviderDriverKind.make("remote"),
+            modelSelection,
+            remoteChild,
+            completionWake: "always",
+          })
+          .pipe(Effect.flip);
+        assert.equal(childRejected._tag, "OrchestratorDispatchError");
+      }),
   );
 });

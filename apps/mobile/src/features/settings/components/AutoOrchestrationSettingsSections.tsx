@@ -9,7 +9,13 @@ import {
   type ModelSelection,
   type ServerProvider,
 } from "@t3tools/contracts";
-import { autoTaskTypeLabel } from "@t3tools/client-runtime/autoOrchestration";
+import {
+  autoTaskTypeLabel,
+  getLeadModelIneligibilityReason,
+  getSavedLeadSelectionIneligibilityReason,
+  supportsLeadMultiAgentRouting,
+  supportsMultiAgentRouting,
+} from "@t3tools/client-runtime/autoOrchestration";
 import { createModelSelection } from "@t3tools/shared/model";
 import type { ScopedServerSettingsPatch } from "@t3tools/shared/projectSettings";
 import { useGT, useMessages } from "gt-react-native";
@@ -184,9 +190,13 @@ export function AutoOrchestrationSettingsSections(props: {
     );
   const supportsMultiAgent =
     supported &&
-    targets.every(
-      ({ environment }) =>
-        environment.serverConfig.environment.capabilities.multiAgentRouting === true,
+    targets.every(({ environment, project }) =>
+      supportsMultiAgentRouting(environment.serverConfig.environment.capabilities, project),
+    );
+  const supportsLeadMultiAgent =
+    supported &&
+    targets.every(({ environment }) =>
+      supportsLeadMultiAgentRouting(environment.serverConfig.environment.capabilities),
     );
 
   const uniform = <K extends keyof AutoOrchestrationSettings>(field: K) => {
@@ -211,6 +221,72 @@ export function AutoOrchestrationSettingsSections(props: {
   const providers = discoverProviders(targets, providersByEnvironment);
   const textGenOptions = collectModelOptions(providers, true);
   const agentOptions = collectModelOptions(providers, false);
+  const plannerOptions = supportsLeadMultiAgent ? agentOptions : textGenOptions;
+  const scopedLeadTargets = targets.map(({ environment, settings }) => ({
+    environmentId: environment.environmentId,
+    capabilities: environment.serverConfig.environment.capabilities,
+    settings,
+  }));
+  const effectiveProvidersByEnvironment = new Map(
+    targets.map(({ environment }) => {
+      const live =
+        providersByEnvironment instanceof Map
+          ? providersByEnvironment.get(environment.environmentId)
+          : undefined;
+      return [environment.environmentId, Array.isArray(live) ? live : []];
+    }),
+  );
+  const hasLeadMultiAgentTarget =
+    supported &&
+    scopedLeadTargets.some((entry) => supportsLeadMultiAgentRouting(entry.capabilities));
+  const leadDisabledReason = (
+    instanceId: ProviderInstanceId,
+    model?: string,
+  ): string | undefined => {
+    if (!hasLeadMultiAgentTarget) return undefined;
+    const reason = getLeadModelIneligibilityReason({
+      targets: scopedLeadTargets,
+      providersByEnvironment: effectiveProvidersByEnvironment,
+      instanceId,
+      model,
+      referenceTextGenerators: targets[0]?.settings.textGenerators,
+    });
+    if (reason === "unsupported_mcp") {
+      return gt(
+        "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
+      );
+    }
+    if (reason === "unavailable") {
+      return gt(
+        "Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.",
+      );
+    }
+    return undefined;
+  };
+  const savedLeadIneligibilityReason = hasLeadMultiAgentTarget
+    ? getSavedLeadSelectionIneligibilityReason({
+        targets: scopedLeadTargets,
+        providersByEnvironment: effectiveProvidersByEnvironment,
+      })
+    : null;
+  const savedLeadWarning =
+    savedLeadIneligibilityReason === "unsupported_mcp"
+      ? gt(
+          "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
+        )
+      : savedLeadIneligibilityReason === "unavailable"
+        ? gt(
+            "Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.",
+          )
+        : undefined;
+  const managedModelsReason =
+    managed("plannerModelSelection") ??
+    managed("routerModelSelection") ??
+    managed("globalFallbackChain");
+  const modelsSectionFooter =
+    savedLeadWarning !== undefined && managedModelsReason !== undefined
+      ? `${savedLeadWarning} ${managedModelsReason}`
+      : (savedLeadWarning ?? managedModelsReason);
 
   const modeNames = {
     manual: gt("Manual", { $context: "manual model selection" }),
@@ -261,10 +337,12 @@ export function AutoOrchestrationSettingsSections(props: {
               label={gt("Escalate complex requests")}
               subtitle={
                 autoEscalateManaged ??
-                gt("Automatically switch Auto turns to Multi-Agent when coordination helps.")
+                gt(
+                  "Automatically switch Auto turns to Lead-Agent coordination when delegation helps.",
+                )
               }
               value={uniform("autoEscalateToMultiAgent") ?? null}
-              disabled={fieldLocked("autoEscalateToMultiAgent")}
+              disabled={!supportsMultiAgent || fieldLocked("autoEscalateToMultiAgent")}
               onValueChange={(autoEscalateToMultiAgent) =>
                 write({ autoOrchestration: { autoEscalateToMultiAgent } })
               }
@@ -354,10 +432,7 @@ export function AutoOrchestrationSettingsSections(props: {
             />
           </SettingsSection>
 
-          <SettingsSection
-            title={gt("Models & fallback chain")}
-            footer={managed("routerModelSelection") ?? managed("globalFallbackChain")}
-          >
+          <SettingsSection title={gt("Models & fallback chain")} footer={modelsSectionFooter}>
             <ListRow
               label={gt("Ambiguous prompt router")}
               description={
@@ -397,11 +472,15 @@ export function AutoOrchestrationSettingsSections(props: {
             ) : null}
 
             <ListRow
-              label={gt("Multi-Agent planner")}
+              label={
+                supportsLeadMultiAgent ? gt("Multi-Agent lead model") : gt("Multi-Agent planner")
+              }
               description={
                 reference.plannerModelSelection
                   ? selectionSummary(reference.plannerModelSelection, providers)
-                  : gt("Built-in plan")
+                  : supportsLeadMultiAgent
+                    ? gt("Automatic (prefer Orchestrator)")
+                    : gt("Built-in plan")
               }
               disabled={fieldLocked("plannerModelSelection")}
               onPress={() => togglePicker("planner")}
@@ -410,7 +489,11 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListChoiceRow
                   separated
-                  label={gt("Built-in plan")}
+                  label={
+                    supportsLeadMultiAgent
+                      ? gt("Automatic (prefer Orchestrator)")
+                      : gt("Built-in plan")
+                  }
                   selected={reference.plannerModelSelection === undefined}
                   disabled={fieldLocked("plannerModelSelection")}
                   onPress={() => {
@@ -418,19 +501,29 @@ export function AutoOrchestrationSettingsSections(props: {
                     setExpandedPicker(null);
                   }}
                 />
-                {textGenOptions.map((option) => (
-                  <ListChoiceRow
-                    key={`planner:${option.key}`}
-                    separated
-                    label={option.label}
-                    selected={sameSelection(reference.plannerModelSelection, option.selection)}
-                    disabled={fieldLocked("plannerModelSelection")}
-                    onPress={() => {
-                      write({ autoOrchestration: { plannerModelSelection: option.selection } });
-                      setExpandedPicker(null);
-                    }}
-                  />
-                ))}
+                {plannerOptions.map((option) => {
+                  const disabledReason = leadDisabledReason(
+                    option.selection.instanceId,
+                    option.selection.model,
+                  );
+                  return (
+                    <ListChoiceRow
+                      key={`planner:${option.key}`}
+                      separated
+                      label={option.label}
+                      {...(disabledReason !== undefined ? { description: disabledReason } : {})}
+                      selected={sameSelection(reference.plannerModelSelection, option.selection)}
+                      disabled={
+                        fieldLocked("plannerModelSelection") || disabledReason !== undefined
+                      }
+                      onPress={() => {
+                        if (disabledReason !== undefined) return;
+                        write({ autoOrchestration: { plannerModelSelection: option.selection } });
+                        setExpandedPicker(null);
+                      }}
+                    />
+                  );
+                })}
               </>
             ) : null}
 
@@ -713,6 +806,9 @@ export function AutoOrchestrationSettingsSections(props: {
             <NumberSettingRow
               separated
               label={gt("Task timeout (minutes)")}
+              description={gt(
+                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
+              )}
               value={taskMinutes}
               min={1}
               max={60}
@@ -724,6 +820,9 @@ export function AutoOrchestrationSettingsSections(props: {
             <NumberSettingRow
               separated
               label={gt("Wall-clock timeout (minutes)")}
+              description={gt(
+                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
+              )}
               value={wallMinutes}
               min={1}
               max={120}

@@ -1520,6 +1520,24 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       assert.strictEqual(goUsageReads, 1);
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+
+  it.effect("reports supportsMcpTools accurately for local vs external servers on OpenCode 2", () =>
+    Effect.gen(function* () {
+      const local = yield* create({}, noHttp);
+      yield* local.snapshot.refresh;
+      assert.isTrue((yield* local.orchestrationAdapter.getCapabilities()).tools.supportsMcpTools);
+
+      const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret");
+      const external = yield* create(
+        { serverUrl: "https://remote.example", serverPassword: "secret" },
+        HttpClient.make((request) => replay.execute(request)),
+      );
+      yield* external.snapshot.refresh;
+      assert.isFalse(
+        (yield* external.orchestrationAdapter.getCapabilities()).tools.supportsMcpTools,
+      );
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
 });
 
 // npm links into opencode-ai for 1.x and @opencode/cli for 2.x.
@@ -1695,6 +1713,22 @@ it.layer(Layer.mergeAll(layer, Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, op
         assert.strictEqual(unreadable.workspaceModels, undefined);
         assert.strictEqual(unreadable.workspaceModelsPending, true);
       }),
+    );
+
+    it.effect(
+      "reports supportsMcpTools accurately for local vs external servers on OpenCode 1",
+      () =>
+        Effect.gen(function* () {
+          const local = yield* create({}, noHttp);
+          assert.isTrue(
+            (yield* local.orchestrationAdapter.getCapabilities()).tools.supportsMcpTools,
+          );
+
+          const external = yield* create({ serverUrl: "http://127.0.0.1:4096" }, noHttp);
+          assert.isFalse(
+            (yield* external.orchestrationAdapter.getCapabilities()).tools.supportsMcpTools,
+          );
+        }).pipe(Effect.scoped),
     );
   },
 );

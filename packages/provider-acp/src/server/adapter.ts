@@ -10377,11 +10377,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
+          const collaborationMode =
+            mcpSession !== undefined
+              ? turnInput.runtimePolicy.orchestrationCollaboration
+              : undefined;
+          const reviewPolicy =
+            collaborationMode !== undefined
+              ? turnInput.runtimePolicy.orchestrationReviewPolicy
+              : undefined;
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
+            ...(collaborationMode === undefined ? {} : { collaborationMode }),
+            ...(reviewPolicy === undefined ? {} : { reviewPolicy }),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -10409,6 +10419,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
+          const hasPriorNativeTurns = turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1;
+          const retractCollaborationIfOff =
+            (previousInstructionState === undefined && hasPriorNativeTurns) ||
+            (compactionMarker !== undefined &&
+              (previousInstructionState === undefined ||
+                previousInstructionState.collaborationMode !== undefined));
           const deliveredContext = (yield* Ref.get(deliveredAppContext)).get(sessionId);
           const appContextEntries = unsentAcpAppContext(
             turnInput.appContext,
@@ -10418,6 +10434,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const text = t3AcpPromptWithInstructions({
             prompt: messageText,
             state: instructionState,
+            ...(retractCollaborationIfOff ? { retractCollaborationIfOff: true } : {}),
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
               : { previousState: previousInstructionState }),

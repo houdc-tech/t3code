@@ -4372,6 +4372,109 @@ it.layer(
       }),
     );
 
+    it.effect(
+      "marks supportsMcpTools: false on ServerProvider when orchestrationAdapter cannot expose MCP tools",
+      () =>
+        Effect.gen(function* () {
+          const openCodeDriver = ProviderDriverKind.make("opencode");
+          const localId = ProviderInstanceId.make("opencode-local");
+          const externalId = ProviderInstanceId.make("opencode-external");
+          const baseSnapshot = (instanceId: ProviderInstanceId) =>
+            ({
+              instanceId,
+              driver: openCodeDriver,
+              status: "ready",
+              enabled: true,
+              installed: true,
+              auth: { status: "authenticated" },
+              checkedAt: "2026-04-29T10:00:00.000Z",
+              version: "2.0.0",
+              models: [],
+              slashCommands: [],
+              skills: [],
+            }) as const satisfies ServerProvider;
+          const makeTestInstance = (instanceId: ProviderInstanceId, supportsMcpTools: boolean) =>
+            ({
+              instanceId,
+              driverKind: openCodeDriver,
+              continuationIdentity: {
+                driverKind: openCodeDriver,
+                continuationKey: `opencode:instance:${instanceId}`,
+              },
+              displayName: undefined,
+              enabled: true,
+              snapshot: {
+                resolveMaintenance: () =>
+                  Effect.succeed(
+                    makeManualOnlyProviderMaintenanceCapabilities({
+                      provider: openCodeDriver,
+                      packageName: null,
+                    }),
+                  ),
+                getSnapshot: Effect.succeed(baseSnapshot(instanceId)),
+                refresh: Effect.succeed(baseSnapshot(instanceId)),
+                streamChanges: Stream.empty,
+                applyUsageLimits: () => Effect.void,
+              },
+              orchestrationAdapter: {
+                getCapabilities: () =>
+                  Effect.succeed({
+                    tools: { supportsMcpTools },
+                  }),
+              } as unknown as ProviderInstance["orchestrationAdapter"],
+              textGeneration: {} as ProviderInstance["textGeneration"],
+            }) satisfies ProviderInstance;
+
+          const localInstance = makeTestInstance(localId, true);
+          const externalInstance = makeTestInstance(externalId, false);
+          const layerInstanceRegistry = Layer.succeed(
+            ProviderInstanceRegistry.ProviderInstanceRegistry,
+            {
+              getInstance: (instanceId) =>
+                Effect.succeed(
+                  instanceId === localId
+                    ? localInstance
+                    : instanceId === externalId
+                      ? externalInstance
+                      : undefined,
+                ),
+              listInstances: Effect.succeed([localInstance, externalInstance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), (pubsub) =>
+                PubSub.subscribe(pubsub),
+              ),
+            },
+          );
+          const scope = yield* Scope.make();
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+          const runtimeServices = yield* Layer.build(
+            ProviderRegistry.layer.pipe(
+              Layer.provide(layerUnusedMutator),
+              Layer.provideMerge(layerInstanceRegistry),
+              Layer.provideMerge(
+                ServerConfig.layerTest(process.cwd(), {
+                  prefix: "t3-provider-registry-mcp-capability-",
+                }),
+              ),
+              Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ).pipe(Scope.provide(scope));
+
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const providers = yield* registry.getProviders;
+            const localProvider = providers.find((candidate) => candidate.instanceId === localId);
+            const externalProvider = providers.find(
+              (candidate) => candidate.instanceId === externalId,
+            );
+            assert.strictEqual(localProvider?.supportsMcpTools, undefined);
+            assert.strictEqual(externalProvider?.supportsMcpTools, false);
+          }).pipe(Effect.provide(runtimeServices));
+        }),
+    );
+
     describe("update results across refreshes", () => {
       const instanceId = ProviderInstanceId.make("codex");
 

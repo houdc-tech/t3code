@@ -476,7 +476,8 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
-  readonly autoRouting?: boolean;
+  readonly autoRouting?: boolean | OrchestrationV2ThreadProjection["runs"][number]["autoRouting"];
+  readonly allowOpen?: boolean;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -551,7 +552,9 @@ function makeLocalCommandHarness(input: {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.autoRouting === true
       ? { autoRouting: { taskType: "qa" as const, reason: "current_model" as const } }
-      : {}),
+      : typeof input.autoRouting === "object"
+        ? { autoRouting: input.autoRouting }
+        : {}),
     id: runId,
     threadId,
     ordinal: 2,
@@ -1222,7 +1225,9 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.allowOpen === true ||
+                  input.failReadsAfterRunning === true ||
+                  input.previousTurn !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1244,7 +1249,9 @@ function makeLocalCommandHarness(input: {
             } as never)
           : runInput.session.startTurn(runInput as never)
         ).pipe(Effect.orDie)
-      : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+      : input.allowOpen === true ||
+          input.failReadsAfterRunning === true ||
+          input.previousTurn !== undefined
         ? Effect.suspend(() =>
             providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
           )
@@ -3694,4 +3701,45 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "starts a real provider turn with autoRouting for Lead Multi-Agent while skipping legacy DAG runs",
+  () =>
+    Effect.gen(function* () {
+      const leadDecision = {
+        taskType: "code_edit" as const,
+        mode: "multi-agent" as const,
+        strategy: "lead" as const,
+        reason: "lead_model" as const,
+      };
+      const leadHarness = makeLocalCommandHarness({
+        text: "Coordinate across providers.",
+        autoRouting: leadDecision,
+        allowOpen: true,
+      });
+
+      yield* leadHarness.start;
+
+      expect(leadHarness.resolveRuntimePolicy).toHaveBeenCalledWith(
+        expect.objectContaining({ autoRouting: leadDecision }),
+      );
+      expect(leadHarness.open).toHaveBeenCalledOnce();
+      expect(leadHarness.startRootRun).toHaveBeenCalledOnce();
+
+      const legacyHarness = makeLocalCommandHarness({
+        text: "Run legacy DAG.",
+        autoRouting: {
+          taskType: "code_edit" as const,
+          mode: "multi-agent" as const,
+          reason: "current_model" as const,
+        },
+      });
+
+      yield* legacyHarness.start;
+
+      expect(legacyHarness.resolveRuntimePolicy).not.toHaveBeenCalled();
+      expect(legacyHarness.open).not.toHaveBeenCalled();
+      expect(legacyHarness.startRootRun).not.toHaveBeenCalled();
+    }),
 );

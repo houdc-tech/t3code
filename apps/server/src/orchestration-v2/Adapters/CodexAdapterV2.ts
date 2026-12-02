@@ -993,6 +993,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
+              collaborationMode: input.runtimePolicy.orchestrationCollaboration,
+              reviewPolicy: input.runtimePolicy.orchestrationReviewPolicy,
             },
           )
         : undefined;

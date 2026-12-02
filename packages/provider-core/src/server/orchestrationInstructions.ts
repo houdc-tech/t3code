@@ -1,5 +1,9 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 import type { McpToolExposureMode } from "./mcpSession.ts";
+import type {
+  ProviderOrchestrationCollaborationMode,
+  ProviderOrchestrationReviewPolicy,
+} from "./ProviderAdapter.ts";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const t3CodeOrchestrationSections = (nativeSubagents = true): ReadonlyArray<string> => [
@@ -76,11 +80,69 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
+export const T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS = `## Cross-provider orchestration
+
+You are leading in a multi-provider workspace with cross-provider delegation enabled.
+- First assess scope and complexity directly: handle simple, narrow, or single-step requests yourself without unnecessary splitting.
+- When a task benefits from parallel work, another provider's strengths, quota balancing, or an independent cross-provider review, call \`orchestrator_capabilities\` once to inspect enabled providers, models, and \`autoQuota\`, then actively delegate subtasks to other enabled providers with \`delegate_task\` instead of relying solely on native subagents.
+- Set \`isolation: "worktree"\` on \`delegate_task\` for parallel independent edits, skip providers whose \`autoQuota\` is exhausted or rate-limited, and synthesize/verify delegated outputs before answering.`;
+
+export const T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS = `## Multi-Agent orchestration
+
+You are leading in Multi-Agent mode.
+- First assess scope and complexity directly: handle simple, narrow, or single-step requests yourself without unnecessary splitting.
+- For complex or multi-part tasks, call \`orchestrator_capabilities\` once and use \`delegate_task\` (with \`isolation: "worktree"\` when parallel subtasks edit files independently) to coordinate implementation, verification, or review, then synthesize results before answering.`;
+
+export const T3_CODE_COLLABORATION_OFF_INSTRUCTIONS = `## Direct execution mode
+
+Multi-agent orchestration and cross-provider delegation guidance from earlier turns in this session are no longer active. Answer directly and do not invoke \`orchestrator_capabilities\` or \`delegate_task\` unless the user explicitly asks to delegate.`;
+
+function sameReviewPolicy(
+  a?: ProviderOrchestrationReviewPolicy,
+  b?: ProviderOrchestrationReviewPolicy,
+): boolean {
+  return a?.mode === b?.mode && a?.maxReviewRounds === b?.maxReviewRounds;
+}
+
+function reviewPolicyLine(reviewPolicy?: ProviderOrchestrationReviewPolicy): string | undefined {
+  if (reviewPolicy === undefined) return undefined;
+  if (reviewPolicy.mode === "off" || reviewPolicy.maxReviewRounds <= 0) {
+    return "- Independent review policy: do not spawn an extra independent review step unless the user explicitly asks for one.";
+  }
+  switch (reviewPolicy.mode) {
+    case "always":
+      return `- Independent review policy: always obtain an independent verification/review before answering (up to ${reviewPolicy.maxReviewRounds} review round(s)).`;
+    case "when-writing":
+      return `- Independent review policy: obtain an independent verification/review before answering when changes modify files or touch complex logic (up to ${reviewPolicy.maxReviewRounds} review round(s)).`;
+  }
+}
+
+export function t3CollaborationInstructions(
+  mode?: ProviderOrchestrationCollaborationMode,
+  reviewPolicy?: ProviderOrchestrationReviewPolicy,
+): string | undefined {
+  let base: string | undefined;
+  switch (mode) {
+    case "cross-provider":
+      base = T3_CODE_CROSS_PROVIDER_ORCHESTRATION_INSTRUCTIONS;
+      break;
+    case "multi-agent":
+      base = T3_CODE_MULTI_AGENT_LEAD_INSTRUCTIONS;
+      break;
+    default:
+      return undefined;
+  }
+  const reviewLine = reviewPolicyLine(reviewPolicy);
+  return reviewLine === undefined ? base : `${base}\n${reviewLine}`;
+}
+
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly collaborationMode?: ProviderOrchestrationCollaborationMode | undefined;
+  readonly reviewPolicy?: ProviderOrchestrationReviewPolicy | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -88,17 +150,30 @@ export function t3AcpPromptWithInstructions(input: {
   readonly prompt: string;
   readonly state: T3AcpInstructionState;
   readonly previousState?: T3AcpInstructionState;
+  readonly retractCollaborationIfOff?: boolean | undefined;
 }): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  const mustRetractCollaboration =
+    input.state.collaborationMode === undefined && input.retractCollaborationIfOff === true;
   if (
+    !mustRetractCollaboration &&
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
-    input.previousState.toolExposure === input.state.toolExposure
+    input.previousState.toolExposure === input.state.toolExposure &&
+    input.previousState.collaborationMode === input.state.collaborationMode &&
+    sameReviewPolicy(input.previousState.reviewPolicy, input.state.reviewPolicy)
   ) {
     return input.prompt;
   }
+  const collaboration =
+    input.state.collaborationMode !== undefined
+      ? t3CollaborationInstructions(input.state.collaborationMode, input.state.reviewPolicy)
+      : input.previousState?.collaborationMode !== undefined ||
+          input.retractCollaborationIfOff === true
+        ? T3_CODE_COLLABORATION_OFF_INSTRUCTIONS
+        : undefined;
   const instructions = [
     input.state.interactionMode === "plan"
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
@@ -108,6 +183,7 @@ export function t3AcpPromptWithInstructions(input: {
           T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
           ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
           T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          ...(collaboration === undefined ? [] : [collaboration]),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),
@@ -134,17 +210,34 @@ export function t3OrchestrationPrompt(input: {
   readonly hasDeviceTools: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
+  readonly collaborationMode?: ProviderOrchestrationCollaborationMode | undefined;
+  readonly deliveredCollaborationMode?: ProviderOrchestrationCollaborationMode | undefined;
+  readonly reviewPolicy?: ProviderOrchestrationReviewPolicy | undefined;
+  readonly deliveredReviewPolicy?: ProviderOrchestrationReviewPolicy | undefined;
+  readonly collaborationUnknown?: boolean | undefined;
   /** Guidance for this provider's own tools, sent until `providerInstructionsDelivered`. */
   readonly providerInstructions?: string;
   readonly providerInstructionsDelivered?: boolean;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
+  const collaborationChanged =
+    input.collaborationMode !== input.deliveredCollaborationMode ||
+    !sameReviewPolicy(input.reviewPolicy, input.deliveredReviewPolicy) ||
+    (input.collaborationMode === undefined && input.collaborationUnknown === true);
+  const collaboration = !collaborationChanged
+    ? undefined
+    : input.collaborationMode !== undefined
+      ? t3CollaborationInstructions(input.collaborationMode, input.reviewPolicy)
+      : input.deliveredCollaborationMode !== undefined || input.collaborationUnknown === true
+        ? T3_CODE_COLLABORATION_OFF_INSTRUCTIONS
+        : undefined;
   const instructions = [
     !input.orchestrationDelivered
       ? orchestrationInstructions(input.hasDeviceTools)
       : input.hasDeviceTools && !input.deviceInstructionsDelivered
         ? T3_CODE_DEVICE_TOOL_INSTRUCTIONS
         : undefined,
+    collaboration,
     input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
   ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
   return instructions.length === 0
@@ -155,6 +248,11 @@ export function t3OrchestrationPrompt(input: {
 export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
+  collaborationMode?: ProviderOrchestrationCollaborationMode,
+  reviewPolicy?: ProviderOrchestrationReviewPolicy,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools) : undefined;
+  if (!hasT3Mcp) return undefined;
+  const base = orchestrationInstructions(hasDeviceTools);
+  const collaboration = t3CollaborationInstructions(collaborationMode, reviewPolicy);
+  return collaboration === undefined ? base : `${base}\n${collaboration}\n`;
 }

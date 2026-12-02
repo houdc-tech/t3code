@@ -7,7 +7,11 @@ import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
-import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_T3_COLLABORATION_COMMAND,
+  PI_T3_MCP_EXTENSION_SOURCE,
+  PI_T3_SERVICE_TIER_COMMAND,
+} from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
@@ -95,6 +99,34 @@ describe("Pi orchestration prompt section", () => {
     assert.isUndefined(result);
     assert.include(sections.t3_code_orchestration, "orchestrator_capabilities");
     assert.include(sections.t3_code_orchestration, PULL_REQUEST_LINKING_INSTRUCTIONS);
+  });
+
+  it("injects and clears Lead collaboration instructions via the extension command", async () => {
+    const bridge = await loadMcpBridge();
+    const setCollaboration = bridge.commands.get(PI_T3_COLLABORATION_COMMAND)!;
+    const beforeStart = bridge.handlers.get("before_agent_start")!;
+    assert.isDefined(setCollaboration);
+
+    const leadText = "## Cross-provider orchestration\nLead with delegate_task.";
+    await setCollaboration(Buffer.from(leadText, "utf8").toString("base64"));
+
+    const sections: Record<string, string> = {};
+    await beforeStart(
+      { systemPrompt: "base", systemPromptOptions: { sections } },
+      { ui: { notify: assert.fail } },
+    );
+    assert.include(sections.t3_code_orchestration, leadText);
+
+    const fallback = await beforeStart({ systemPrompt: "base" }, { ui: { notify: assert.fail } });
+    assert.include(fallback!.systemPrompt, leadText);
+
+    await setCollaboration("");
+    const clearedSections: Record<string, string> = {};
+    await beforeStart(
+      { systemPrompt: "base", systemPromptOptions: { sections: clearedSections } },
+      { ui: { notify: assert.fail } },
+    );
+    assert.notInclude(clearedSections.t3_code_orchestration, leadText);
   });
 });
 

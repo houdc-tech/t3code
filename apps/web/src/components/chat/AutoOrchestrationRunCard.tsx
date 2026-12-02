@@ -314,13 +314,15 @@ export function AutoOrchestrationRunCard(props: {
 
   const routing = latestAutoRun.autoRouting;
   const isMultiAgent = routing.mode === "multi-agent";
+  const hasLegacyTaskGraph = isMultiAgent && routing.strategy !== "lead";
   const isRunActive = isRunActiveStatus(latestAutoRun.status);
   const auditChain = deriveAutoRunAuditChain(props.runs, props.turnItems, latestAutoRun.id);
   const hasAuditDetails =
     auditChain.length > 1 || auditChain.some((entry) => entry.errorMessage !== undefined);
 
   const graphExpanded =
-    isMultiAgent && (graphToggle?.runId === latestAutoRun.id ? graphToggle.open : isRunActive);
+    hasLegacyTaskGraph &&
+    (graphToggle?.runId === latestAutoRun.id ? graphToggle.open : isRunActive);
   const auditExpanded =
     hasAuditDetails &&
     (auditToggle?.runId === latestAutoRun.id
@@ -357,7 +359,7 @@ export function AutoOrchestrationRunCard(props: {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {isMultiAgent ? (
+          {hasLegacyTaskGraph ? (
             <Button
               type="button"
               size="xs"
@@ -412,7 +414,7 @@ export function AutoOrchestrationRunCard(props: {
         </div>
       ) : null}
 
-      {isMultiAgent && graphExpanded ? (
+      {hasLegacyTaskGraph && graphExpanded ? (
         <AutoGraphPanel
           environmentId={props.environmentId}
           threadId={props.threadId}

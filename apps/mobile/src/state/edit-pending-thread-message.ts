@@ -1,14 +1,17 @@
-import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS, type ExecutionMode } from "@t3tools/contracts";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 import { msg } from "gt-react-native";
 import { m } from "../i18n/messages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
+import { serverEnvironment } from "./server";
 import {
   confirmThreadOutboxMessageQueued,
   threadOutboxRevision,
   type QueuedThreadMessage,
 } from "./thread-outbox";
 import { removeThreadOutboxMessage } from "./thread-outbox-removal";
+import { environmentThreadShells } from "./threads";
 import {
   flushComposerDrafts,
   getComposerDraftSnapshot,
@@ -23,6 +26,46 @@ import {
   holdEditingQueuedMessage,
   releaseEditingQueuedMessage,
 } from "./use-thread-outbox";
+
+export function restoredExecutionModeSettings(queuedMessage: QueuedThreadMessage): {
+  readonly executionMode?: ExecutionMode;
+  readonly executionModeDefault?: ExecutionMode;
+} {
+  if (queuedMessage.executionMode === undefined || queuedMessage.executionMode === "inherit") {
+    return {};
+  }
+  const executionMode = queuedMessage.executionMode;
+  if (queuedMessage.executionModeDefault !== undefined) {
+    return {
+      executionMode,
+      executionModeDefault: queuedMessage.executionModeDefault,
+    };
+  }
+  const serverConfig = appAtomRegistry.get(
+    serverEnvironment.configValueAtom(queuedMessage.environmentId),
+  );
+  const threadShellsAtom = (environmentThreadShells as typeof environmentThreadShells | undefined)
+    ?.threadShellsAtom;
+  const projectId =
+    queuedMessage.creation?.projectId ??
+    (threadShellsAtom
+      ? appAtomRegistry
+          .get(threadShellsAtom)
+          ?.find(
+            (thread) =>
+              thread.environmentId === queuedMessage.environmentId &&
+              thread.id === queuedMessage.threadId,
+          )?.projectId
+      : undefined);
+  const executionModeDefault =
+    serverConfig && projectId
+      ? autoRoutingSettingsForProject(serverConfig.settings, projectId)?.defaultExecutionMode
+      : undefined;
+  return {
+    executionMode,
+    ...(executionModeDefault !== undefined ? { executionModeDefault } : {}),
+  };
+}
 
 /** Take delivery ownership before any await; the durable draft then takes ownership of the files. */
 export async function editPendingThreadMessage(message: QueuedThreadMessage): Promise<boolean> {
@@ -58,6 +101,7 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
       ...(message.modelSelection ? { modelSelection: message.modelSelection } : {}),
       ...(message.runtimeMode ? { runtimeMode: message.runtimeMode } : {}),
       ...(message.interactionMode ? { interactionMode: message.interactionMode } : {}),
+      ...restoredExecutionModeSettings(message),
     });
     rollback = { snapshot, merged: getComposerDraftSnapshot(draftKey) };
     await flushComposerDrafts();

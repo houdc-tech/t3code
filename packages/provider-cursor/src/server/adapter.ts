@@ -1137,6 +1137,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           readonly agent: string;
           readonly orchestration: boolean;
           readonly device: boolean;
+          readonly collaborationMode:
+            | ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationCollaboration"]
+            | undefined;
+          readonly reviewPolicy:
+            | ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationReviewPolicy"]
+            | undefined;
+          readonly collaborationUnknown: boolean;
           readonly backgroundWait: boolean;
           readonly runtime: string | undefined;
         } | null>(null);
@@ -2564,13 +2571,19 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             case "summary-completed":
               if (update.failed !== true) {
                 context.compacted = true;
-                yield* Ref.set(told, {
+                yield* Ref.update(told, (current) => ({
                   agent: context.run.agentId,
                   orchestration: false,
                   device: false,
+                  collaborationMode: undefined,
+                  reviewPolicy: undefined,
+                  collaborationUnknown:
+                    current?.collaborationMode !== undefined ||
+                    current?.collaborationUnknown === true ||
+                    context.input.runtimePolicy.orchestrationCollaboration !== undefined,
                   backgroundWait: false,
                   runtime: undefined,
-                });
+                }));
                 yield* Ref.update(interruptedPrompt, (current) =>
                   current?.agent === context.run.agentId
                     ? { ...current, runtimeInstructions: undefined }
@@ -2972,6 +2985,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           delivered: {
             readonly orchestration: boolean;
             readonly device: boolean;
+            readonly collaborationMode:
+              | ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationCollaboration"]
+              | undefined;
+            readonly reviewPolicy:
+              | ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationReviewPolicy"]
+              | undefined;
+            readonly collaborationUnknown: boolean;
             readonly backgroundWait: boolean;
             readonly runtime: string | undefined;
           },
@@ -2995,6 +3015,18 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             hasDeviceTools,
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
+            collaborationMode:
+              mcpServers !== undefined
+                ? turnInput.runtimePolicy.orchestrationCollaboration
+                : undefined,
+            deliveredCollaborationMode: delivered.collaborationMode,
+            reviewPolicy:
+              mcpServers !== undefined &&
+              turnInput.runtimePolicy.orchestrationCollaboration !== undefined
+                ? turnInput.runtimePolicy.orchestrationReviewPolicy
+                : undefined,
+            deliveredReviewPolicy: delivered.reviewPolicy,
+            collaborationUnknown: delivered.collaborationUnknown,
             providerInstructions: CURSOR_BACKGROUND_WAIT_INSTRUCTIONS,
             providerInstructionsDelivered: delivered.backgroundWait,
           });
@@ -3080,12 +3112,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const known = yield* Ref.get(told);
             // A conversation this process has not sent to was told on its first run.
+            const resumedNative = turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1;
             const delivered =
               known?.agent === agent.nativeThreadId
                 ? known
                 : {
-                    orchestration: turnInput.nativeThreadHasTurns ?? turnInput.runOrdinal > 1,
+                    orchestration: resumedNative,
                     device: false,
+                    collaborationMode: undefined,
+                    reviewPolicy: undefined,
+                    collaborationUnknown: resumedNative,
                     backgroundWait: false,
                     runtime: undefined,
                   };
@@ -3241,6 +3277,20 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 agent: agent.nativeThreadId,
                 orchestration: !compacted && (delivered.orchestration || mcpServers !== undefined),
                 device: !compacted && hasDeviceTools,
+                collaborationMode:
+                  !compacted && mcpServers !== undefined
+                    ? turnInput.runtimePolicy.orchestrationCollaboration
+                    : undefined,
+                reviewPolicy:
+                  !compacted &&
+                  mcpServers !== undefined &&
+                  turnInput.runtimePolicy.orchestrationCollaboration !== undefined
+                    ? turnInput.runtimePolicy.orchestrationReviewPolicy
+                    : undefined,
+                collaborationUnknown:
+                  !compacted && mcpServers !== undefined
+                    ? false
+                    : delivered.collaborationMode !== undefined || delivered.collaborationUnknown,
                 backgroundWait:
                   !compacted && (delivered.backgroundWait || mcpServers !== undefined),
                 runtime: compacted ? undefined : delivered.runtime,
@@ -3788,13 +3838,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }
               const threadId = rollbackInput.providerThread.appThreadId ?? input.threadId;
               const { target } = rollbackInput;
-              // The kept turns may predate a compaction, so the instructions are sent again.
-              const forgetConversation = (agent: string) =>
+              // Kept turns on a rewound session may predate compaction; a brand-new one is clean.
+              const forgetConversation = (agent: string, collaborationUnknown: boolean) =>
                 Effect.all([
                   Ref.set(told, {
                     agent,
                     orchestration: false,
                     device: false,
+                    collaborationMode: undefined,
+                    reviewPolicy: undefined,
+                    collaborationUnknown,
                     backgroundWait: false,
                     runtime: undefined,
                   }),
@@ -3827,7 +3880,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   });
                 }
                 yield* agent.session.rewindAfterRun(keptRunId);
-                yield* forgetConversation(agent.nativeThreadId);
+                yield* forgetConversation(agent.nativeThreadId, true);
                 yield* agent.session.close.pipe(Effect.ignore);
                 yield* Ref.set(liveAgent, null);
                 return {
@@ -3848,7 +3901,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 modelSelection: input.modelSelection,
                 runtimePolicy: input.runtimePolicy,
               });
-              yield* forgetConversation(opened.nativeThreadId);
+              yield* forgetConversation(opened.nativeThreadId, false);
               return {
                 providerThread: {
                   ...rollbackInput.providerThread,

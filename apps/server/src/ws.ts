@@ -188,9 +188,12 @@ import {
 } from "./orchestration-v2/threadHistoryPaging.ts";
 import {
   makeLiveBodyDeduper,
+  parseWireClientCapabilities,
   projectDomainEventForWire,
   projectThreadProjectionForWire,
+  projectThreadStreamItemForClient,
   threadStreamEventItem,
+  type WireClientCapabilities,
 } from "./orchestration-v2/WireProjection.ts";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -948,12 +951,20 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     readonly acceptCompactTurnItems?: boolean;
     readonly acceptDedupedBodies?: boolean;
     readonly acceptCompactIds?: boolean;
+    readonly wireClient?: WireClientCapabilities;
   }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const dedupeBodies = input.acceptDedupedBodies === true;
+    const wireClient = input.wireClient;
     // Replay, snapshot, and live tail share one deduper: it must see every delivered record.
-    const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) =>
-      dedupeBodies ? Stream.suspend(() => Stream.map(stream, makeLiveBodyDeduper())) : stream;
+    const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
+      const deduped = dedupeBodies
+        ? Stream.suspend(() => Stream.map(stream, makeLiveBodyDeduper()))
+        : stream;
+      return wireClient === undefined || wireClient.autoLeadMultiAgent === true
+        ? deduped
+        : Stream.map(deduped, (item) => projectThreadStreamItemForClient(item, wireClient));
+    };
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
 
     yield* Effect.annotateCurrentSpan({
@@ -1472,6 +1483,7 @@ export const layerWsRpc = (
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
   settingsClient: ServerSettings.SettingsClient,
+  wireClient: WireClientCapabilities = {},
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -1481,6 +1493,7 @@ export const layerWsRpc = (
       const baseIntakeContext = yield* Effect.context<
         | ThreadManagementService.ThreadManagementService
         | ThreadLaunchService.ThreadLaunchService
+        | ProjectStore.ProjectStoreV2
         | FileSystem.FileSystem
         | ServerConfig.ServerConfig
         | ServerSettings.ServerSettingsService
@@ -2251,7 +2264,7 @@ export const layerWsRpc = (
                   Effect.map(
                     (snapshot) =>
                       buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(snapshot.projection),
+                        projection: projectThreadProjectionForWire(snapshot.projection, wireClient),
                         snapshotSequence: snapshot.snapshotSequence,
                       }).projection,
                   ),
@@ -2343,7 +2356,7 @@ export const layerWsRpc = (
                   ),
                   Effect.map((result) => ({
                     ...result,
-                    projection: projectThreadProjectionForWire(result.projection),
+                    projection: projectThreadProjectionForWire(result.projection, wireClient),
                   })),
                   Effect.catchTags({
                     AutoRoutingError: (cause) =>
@@ -2426,7 +2439,7 @@ export const layerWsRpc = (
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.andThen(subscribeOrchestrationV2Thread({ ...input, wireClient })),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
@@ -2908,7 +2921,12 @@ export const layerWsRpc = (
           peerLinks.names.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) => peerLinks.unlink(environmentId),
-        [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
+        [WS_METHODS.peerLinksSubscribeThread]: (input) =>
+          wireClient.autoLeadMultiAgent === true
+            ? peerThreadRelay.subscribe(input)
+            : peerThreadRelay
+                .subscribe(input)
+                .pipe(Stream.map((item) => projectThreadStreamItemForClient(item, wireClient))),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerThreadRelay.historyPage(input)),
@@ -3983,6 +4001,9 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const autoRouter = yield* Effect.serviceOption(AutoRouter.AutoRouter);
+    const autoOrchestrationStore = yield* Effect.serviceOption(
+      AutoOrchestrationStore.AutoOrchestrationStore,
+    );
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
@@ -4059,6 +4080,9 @@ export const layer = Layer.unwrap(
               serverBrowser,
               reportProfiles,
               readSettingsClient(url.value),
+              parseWireClientCapabilities(
+                url.value.searchParams.get(CLIENT_CAPABILITIES_QUERY_PARAM),
+              ),
             ).pipe(
               Layer.provideMerge(RpcSerialization.layerJson),
               // Handler-context reporters see only request defects, not server-wide defects.
@@ -4111,6 +4135,15 @@ export const layer = Layer.unwrap(
           (effect) =>
             Option.isSome(autoRouter)
               ? effect.pipe(Effect.provideService(AutoRouter.AutoRouter, autoRouter.value))
+              : effect,
+          (effect) =>
+            Option.isSome(autoOrchestrationStore)
+              ? effect.pipe(
+                  Effect.provideService(
+                    AutoOrchestrationStore.AutoOrchestrationStore,
+                    autoOrchestrationStore.value,
+                  ),
+                )
               : effect,
         );
         const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);

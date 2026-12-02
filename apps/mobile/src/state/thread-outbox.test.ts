@@ -117,6 +117,7 @@ describe("thread outbox", () => {
       const message = {
         ...queuedMessage({ messageId: executionMode, createdAt: "2026-11-27T00:00:00.000Z" }),
         executionMode,
+        executionModeDefault: "auto" as const,
       };
       expect(decodeQueuedThreadMessage(encodeQueuedThreadMessage(message))).toEqual(message);
     }

@@ -21,6 +21,8 @@ export const CLIENT_CAPABILITIES_QUERY_PARAM = "clientCapabilities";
 export const SETTINGS_SECRET_REFERENCES_CAPABILITY = "settingsSecretReferences";
 /** Usage limit sources may be of kind "http", not only "cliproxy". */
 export const HTTP_USAGE_LIMIT_SOURCES_CAPABILITY = "httpUsageLimitSources";
+/** Auto runs can stream and store strategy="lead" and reason="lead_model". */
+export const AUTO_LEAD_MULTI_AGENT_CAPABILITY = "autoLeadMultiAgent";
 
 export const ExecutionEnvironmentPlatformOs = Schema.Literals([
   "darwin",
@@ -217,6 +219,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   freshContext: Schema.optionalKey(Schema.Boolean),
   autoRouting: Schema.optionalKey(Schema.Boolean),
   multiAgentRouting: Schema.optionalKey(Schema.Boolean),
+  /** Server runs Multi-Agent through a Lead agent without legacy single-repo or durable task-graph restrictions. */
+  leadMultiAgentRouting: Schema.optionalKey(Schema.Boolean),
   /** Server saves and runs scheduled task `threadMode`; older servers ignore it. */
   scheduledTaskThreadModes: Schema.optionalKey(Schema.Boolean),
   /** Server can transcribe 16 kHz mono PCM audio on the environment machine. */

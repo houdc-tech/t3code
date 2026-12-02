@@ -922,15 +922,13 @@ const layerCommandReadiness = HttpRouter.middleware(
 
 const layerAutoCapabilities = AgentCapabilityRegistry.layer.pipe(
   Layer.provide(layerAutoOrchestrationStore),
+  Layer.provide(ProjectionStoreV2.layer),
 );
 const layerAutoRouter = AutoRouter.layer.pipe(
   Layer.provide(TextGenerators.layer),
   Layer.provide(layerAutoCapabilities),
   Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
-  Layer.provide(ProjectionStoreV2.layer),
-  Layer.provide(layerAutoOrchestrationStore),
-  Layer.provide(RuntimeLayer.layerProjectService),
-  Layer.provide(GitVcsDriver.layer),
+  Layer.provide(ProjectStore.layer),
 );
 
 const layerMakeRoutes = Layer.mergeAll(

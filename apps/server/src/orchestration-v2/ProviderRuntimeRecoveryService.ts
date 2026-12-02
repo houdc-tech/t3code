@@ -90,7 +90,12 @@ export class ProviderRuntimeRecoveryService extends Context.Service<
 
 function nonterminalRuns(projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
   return projection.runs.filter((run) => {
-    if (run.status === "starting" && run.autoRouting?.mode === "multi-agent") return false;
+    if (
+      run.status === "starting" &&
+      run.autoRouting?.mode === "multi-agent" &&
+      run.autoRouting.strategy !== "lead"
+    )
+      return false;
     const status: string = run.status;
     return (
       status === "preparing" ||

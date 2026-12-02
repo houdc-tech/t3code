@@ -7482,6 +7482,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.restartContinuationOfRunId,
               command.usageLimitContinuationOfRunId,
               command.steerFollowUpOfRunId,
+              command.delegatedCompletion?.parentRunId,
               ...(command.dispatchMode.type === "steer_active" ||
               command.dispatchMode.type === "restart_active"
                 ? [command.dispatchMode.targetRunId]
@@ -8051,6 +8052,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         generation: delivery.generation,
         taskIds: delivery.taskIds,
       };
+      if (routingDecision === undefined) {
+        const inheritedAuto =
+          parentRun.autoRouting !== undefined &&
+          !(
+            parentRun.autoRouting.mode === "multi-agent" &&
+            parentRun.autoRouting.strategy !== "lead"
+          )
+            ? { autoRouting: parentRun.autoRouting }
+            : {};
+        const inheritedManaged =
+          parentRun.autoManagedTask === true ? { autoManagedTask: true as const } : {};
+        autoRouting = { ...autoRouting, ...inheritedAuto, ...inheritedManaged };
+      }
     }
     // A steer that switches provider needs a new turn. A provider that cannot restart its
     // turn for new input takes it after the turn, like a provider that cannot steer at all.
@@ -8230,7 +8244,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Multi-Agent requires an idle thread with plain text.",
         });
       }
-      const { mode: _omittedMode, ...singleAgentDecision } = routingDecision;
+      const {
+        mode: _omittedMode,
+        strategy: _omittedStrategy,
+        ...singleAgentDecision
+      } = routingDecision;
       routingDecision = singleAgentDecision;
       autoRouting = {
         autoRouting: singleAgentDecision,
@@ -8356,14 +8374,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const hasBusyOrQueuedRuns = projection.runs.some(
       (run) => isActiveRun(run) || run.status === "queued",
     );
+    const isLegacyMultiAgentGraph = routingDecision?.strategy !== "lead";
     if (
       routingDecision?.mode === "multi-agent" &&
       (shouldQueue ||
         hasPendingRequests ||
         hasBusyOrQueuedRuns ||
         outputSchema !== undefined ||
-        command.attachments.length > 0 ||
-        command.context !== undefined)
+        (isLegacyMultiAgentGraph &&
+          (command.attachments.length > 0 || command.context !== undefined)))
     ) {
       if (routing?.explicitMultiAgent === true) {
         return yield* new OrchestratorCommandRejectedError({
@@ -8372,7 +8391,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Multi-Agent requires an idle thread with plain text.",
         });
       }
-      const { mode: _omittedMode, ...singleAgentDecision } = routingDecision;
+      const {
+        mode: _omittedMode,
+        strategy: _omittedStrategy,
+        ...singleAgentDecision
+      } = routingDecision;
       routingDecision = singleAgentDecision;
       autoRouting = shouldQueue
         ? managedTask?.commandId === command.commandId
@@ -10416,10 +10439,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent run ${command.parentRunId} is stopping.`,
         });
       }
-      if (
-        parentRun.autoManagedTask === true ||
-        (parentRun.autoRouting?.mode === "multi-agent") !== (managedTask !== undefined)
-      ) {
+      const isLegacyAutoGraph =
+        parentRun.autoRouting?.mode === "multi-agent" && parentRun.autoRouting.strategy !== "lead";
+      if (parentRun.autoManagedTask === true || isLegacyAutoGraph !== (managedTask !== undefined)) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -11137,6 +11159,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Parent run ${command.parentRunId} is stopping.`,
+      });
+    }
+    const delegationUsage = yield* projectionStore
+      .getDelegationUsage(command.parentThreadId, parentRun.id)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
+      );
+    if (
+      parentRun.autoManagedTask === true ||
+      parentRun.autoRouting !== undefined ||
+      delegationUsage.autoRoot !== null
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause:
+          "Delegating to a linked environment is not supported inside an Auto Orchestration run.",
       });
     }
     const now = yield* DateTime.now;
@@ -13488,6 +13529,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(mapDispatchError(command));
     if (
       run?.autoRouting?.mode !== "multi-agent" ||
+      run.autoRouting.strategy === "lead" ||
       run.status !== "starting" ||
       run.rootNodeId === null
     )
@@ -17367,7 +17409,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* dispatchUnsupported(command);
     }
     const routing = yield* RoutingDecisionForCommand;
-    if (routing?.commandIds.includes(command.commandId) === true) {
+    if (
+      routing?.commandIds.includes(command.commandId) === true &&
+      !(command.type === "message.dispatch" && command.delegatedCompletion !== undefined)
+    ) {
       const pending = yield* Ref.get(events);
       const created = pending.find(
         (event) => event.type === "run.created" && event.payload.autoRouting !== undefined,
@@ -17378,6 +17423,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const decision = created.payload.autoRouting;
         const reasons = {
           current_model: "Kept the current model for this task.",
+          lead_model: "Selected as the Multi-Agent lead coordinator.",
           task_preference: "Matched a configured task preference.",
           provider_priority: "Selected an eligible model by provider priority.",
           quota_fallback: "The previous model's quota was exhausted or cooling down.",
@@ -17425,7 +17471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             type: "system_notice",
             level: "info",
             message:
-              decision.mode === "multi-agent"
+              decision.mode === "multi-agent" && decision.strategy !== "lead"
                 ? "Planning the work. Worker assignments will appear below."
                 : `${selection.model} (${selection.instanceId}). ${reasons[decision.reason]}`,
           },

@@ -62,6 +62,19 @@ export const ProviderAdapterV2RuntimeWorkspace = Schema.Struct({
 });
 export type ProviderAdapterV2RuntimeWorkspace = typeof ProviderAdapterV2RuntimeWorkspace.Type;
 
+export const ProviderOrchestrationCollaborationMode = Schema.Literals([
+  "cross-provider",
+  "multi-agent",
+]);
+export type ProviderOrchestrationCollaborationMode =
+  typeof ProviderOrchestrationCollaborationMode.Type;
+
+export const ProviderOrchestrationReviewPolicy = Schema.Struct({
+  mode: Schema.Literals(["off", "when-writing", "always"]),
+  maxReviewRounds: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2 })),
+});
+export type ProviderOrchestrationReviewPolicy = typeof ProviderOrchestrationReviewPolicy.Type;
+
 export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
@@ -74,6 +87,8 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
    */
   maxRuntimeMode: Schema.optional(RuntimeMode),
   workspace: Schema.optional(ProviderAdapterV2RuntimeWorkspace),
+  orchestrationCollaboration: Schema.optional(ProviderOrchestrationCollaborationMode),
+  orchestrationReviewPolicy: Schema.optional(ProviderOrchestrationReviewPolicy),
 });
 export type ProviderAdapterV2RuntimePolicy = typeof ProviderAdapterV2RuntimePolicy.Type;
 

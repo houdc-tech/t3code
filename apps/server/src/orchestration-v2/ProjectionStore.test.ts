@@ -12536,4 +12536,712 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "traces getDelegationUsage across same-thread delegatedCompletion Lead continuations",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = DateTime.makeUnsafe("2026-12-01T10:00:00.000Z");
+        const leadThread = ThreadId.make("thread:lead-delegation");
+        const childThread = ThreadId.make("thread:lead-delegation-child");
+        const projectId = ProjectId.make("project:lead-delegation");
+        const rootRunId = RunId.make("run:lead-root");
+        const contRunId = RunId.make("run:lead-cont");
+        const childRunId = RunId.make("run:lead-child");
+        const rootMsgId = MessageId.make("message:lead-root");
+        const contMsgId = MessageId.make("message:lead-cont");
+        const childMsgId = MessageId.make("message:lead-child");
+        const subagentId = NodeId.make("node:lead-subagent");
+        const parentNodeId = NodeId.make("node:lead-parent");
+
+        const makeThread = (
+          id: ThreadId,
+          lineage: {
+            readonly parentThreadId: ThreadId | null;
+            readonly relationshipToParent: "subagent" | null;
+            readonly rootThreadId: ThreadId;
+          },
+        ) =>
+          store.apply({
+            id: EventId.make(`evt:thread:${id}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId,
+              title: id,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage,
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+        yield* makeThread(leadThread, {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: leadThread,
+        });
+        yield* makeThread(childThread, {
+          parentThreadId: leadThread,
+          relationshipToParent: "subagent",
+          rootThreadId: leadThread,
+        });
+
+        yield* store.apply({
+          id: EventId.make("evt:lead-root-msg"),
+          type: "message.updated",
+          threadId: leadThread,
+          runId: rootRunId,
+          occurredAt: now,
+          payload: {
+            id: rootMsgId,
+            threadId: leadThread,
+            runId: rootRunId,
+            nodeId: null,
+            role: "user",
+            text: "Lead task",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("evt:lead-root-run"),
+          type: "run.created",
+          threadId: leadThread,
+          runId: rootRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: rootRunId,
+            threadId: leadThread,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: rootMsgId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+            autoRouting: {
+              taskType: "code_edit",
+              mode: "multi-agent",
+              strategy: "lead",
+              reason: "lead_model",
+            },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("evt:lead-cont-msg"),
+          type: "message.updated",
+          threadId: leadThread,
+          runId: contRunId,
+          occurredAt: now,
+          payload: {
+            id: contMsgId,
+            threadId: leadThread,
+            runId: contRunId,
+            nodeId: null,
+            role: "user",
+            text: "Child completed",
+            attachments: [],
+            streaming: false,
+            createdBy: "system",
+            creationSource: "server",
+            createdAt: now,
+            updatedAt: now,
+            delegatedCompletion: { parentRunId: rootRunId, generation: 1, taskIds: [] },
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("evt:lead-cont-run"),
+          type: "run.created",
+          threadId: leadThread,
+          runId: contRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: contRunId,
+            threadId: leadThread,
+            ordinal: 2,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: contMsgId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("evt:lead-subagent"),
+          type: "subagent.updated",
+          threadId: leadThread,
+          runId: contRunId,
+          nodeId: subagentId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: subagentId,
+            threadId: leadThread,
+            runId: contRunId,
+            parentNodeId,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: ProviderThreadId.make("provider-thread:lead-child"),
+            childThreadId: childThread,
+            nativeTaskRef: null,
+            prompt: "Do the work",
+            title: "worker",
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("evt:lead-child-run"),
+          type: "run.created",
+          threadId: childThread,
+          runId: childRunId,
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: childRunId,
+            threadId: childThread,
+            ordinal: 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: childMsgId,
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "completed",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+
+        const usage = yield* store.getDelegationUsage(leadThread, contRunId);
+        assert.equal(usage.autoRoot?.runId, rootRunId);
+        assert.equal(usage.active, 1);
+        assert.equal(usage.inRun, 1);
+        assert.equal(usage.totalRuns, 3);
+      }),
+  );
+
+  it.effect(
+    "preserves getDelegationUsage root across >16 delegatedCompletion links, handles cycles, and fails closed past cap",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = DateTime.makeUnsafe("2026-12-01T11:00:00.000Z");
+        const projectId = ProjectId.make("project:lead-deep-chain");
+        const leadThread = ThreadId.make("thread:lead-deep-chain");
+
+        yield* store.apply({
+          id: EventId.make("evt:deep:thread"),
+          type: "thread.created",
+          threadId: leadThread,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: leadThread,
+            projectId,
+            title: "Deep chain",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: leadThread },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+
+        const addRun = (index: number, parentRunId?: RunId) =>
+          Effect.gen(function* () {
+            const runId = RunId.make(`run:deep:${index}`);
+            const messageId = MessageId.make(`msg:deep:${index}`);
+            yield* store.apply({
+              id: EventId.make(`evt:deep:msg:${index}`),
+              type: "message.updated",
+              threadId: leadThread,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: messageId,
+                threadId: leadThread,
+                runId,
+                nodeId: null,
+                role: "user",
+                text: `Step ${index}`,
+                attachments: [],
+                streaming: false,
+                createdBy: parentRunId === undefined ? "user" : "system",
+                creationSource: parentRunId === undefined ? "web" : "server",
+                createdAt: now,
+                updatedAt: now,
+                ...(parentRunId === undefined
+                  ? {}
+                  : { delegatedCompletion: { parentRunId, generation: index, taskIds: [] } }),
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`evt:deep:run:${index}`),
+              type: "run.created",
+              threadId: leadThread,
+              runId,
+              driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId: leadThread,
+                ordinal: index + 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: messageId,
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: index === 0 ? "completed" : "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                ...(index === 0
+                  ? {
+                      autoRouting: {
+                        taskType: "code_edit",
+                        mode: "multi-agent",
+                        strategy: "lead",
+                        reason: "lead_model",
+                      },
+                    }
+                  : {}),
+              },
+            });
+            return { runId, messageId };
+          });
+
+        // 21 runs = 20 sequential delegatedCompletion links (> 16).
+        const rootRunId = RunId.make("run:deep:0");
+        yield* addRun(0);
+        for (let i = 1; i <= 20; i++) {
+          yield* addRun(i, RunId.make(`run:deep:${i - 1}`));
+          yield* store.apply({
+            id: EventId.make(`evt:deep:sub:${i}`),
+            type: "subagent.updated",
+            threadId: leadThread,
+            runId: RunId.make(`run:deep:${i - 1}`),
+            nodeId: NodeId.make(`node:deep:sub:${i}`),
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: NodeId.make(`node:deep:sub:${i}`),
+              threadId: leadThread,
+              runId: RunId.make(`run:deep:${i - 1}`),
+              parentNodeId: NodeId.make(`node:deep:parent:${i - 1}`),
+              origin: "app_owned",
+              createdBy: "agent",
+              driver,
+              providerInstanceId,
+              providerThreadId: ProviderThreadId.make(`pt:deep:${i}`),
+              childThreadId: null,
+              nativeTaskRef: null,
+              prompt: `Subagent ${i}`,
+              title: `worker-${i}`,
+              model: null,
+              status: "completed",
+              result: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        }
+
+        const deepUsage = yield* store.getDelegationUsage(leadThread, RunId.make("run:deep:20"));
+        assert.equal(deepUsage.autoRoot?.runId, rootRunId);
+        assert.equal(deepUsage.inRun, 20);
+        assert.equal(deepUsage.totalRuns, 21);
+
+        // Cyclic delegatedCompletion link terminates cleanly without looping.
+        yield* store.apply({
+          id: EventId.make("evt:deep:cycle-msg-0"),
+          type: "message.updated",
+          threadId: leadThread,
+          runId: rootRunId,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make("msg:deep:0"),
+            threadId: leadThread,
+            runId: rootRunId,
+            nodeId: null,
+            role: "user",
+            text: "Step 0",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+            delegatedCompletion: {
+              parentRunId: RunId.make("run:deep:20"),
+              generation: 99,
+              taskIds: [],
+            },
+          },
+        });
+        const cyclicUsage = yield* store.getDelegationUsage(leadThread, RunId.make("run:deep:20"));
+        assert.equal(cyclicUsage.autoRoot?.runId, rootRunId);
+        assert.equal(cyclicUsage.inRun, 20);
+
+        // Chain exceeding 512 links fails closed instead of silently picking an intermediate run.
+        const capThread = ThreadId.make("thread:lead-over-cap");
+        yield* store.apply({
+          id: EventId.make("evt:cap:thread"),
+          type: "thread.created",
+          threadId: capThread,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: capThread,
+            projectId,
+            title: "Over cap chain",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: capThread },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+        for (let i = 0; i <= 515; i++) {
+          const runId = RunId.make(`run:cap:${i}`);
+          const messageId = MessageId.make(`msg:cap:${i}`);
+          yield* store.apply({
+            id: EventId.make(`evt:cap:msg:${i}`),
+            type: "message.updated",
+            threadId: capThread,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: messageId,
+              threadId: capThread,
+              runId,
+              nodeId: null,
+              role: "user",
+              text: `Cap ${i}`,
+              attachments: [],
+              streaming: false,
+              createdBy: i === 0 ? "user" : "system",
+              creationSource: i === 0 ? "web" : "server",
+              createdAt: now,
+              updatedAt: now,
+              ...(i === 0
+                ? {}
+                : {
+                    delegatedCompletion: {
+                      parentRunId: RunId.make(`run:cap:${i - 1}`),
+                      generation: i,
+                      taskIds: [],
+                    },
+                  }),
+            },
+          });
+          yield* store.apply({
+            id: EventId.make(`evt:cap:run:${i}`),
+            type: "run.created",
+            threadId: capThread,
+            runId,
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId: capThread,
+              ordinal: i + 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: null,
+              userMessageId: messageId,
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+              ...(i === 10
+                ? {
+                    autoRouting: {
+                      taskType: "code_edit",
+                      mode: "multi-agent",
+                      strategy: "lead",
+                      reason: "lead_model",
+                    },
+                  }
+                : {}),
+            },
+          });
+        }
+        const capError = yield* store
+          .getDelegationUsage(capThread, RunId.make("run:cap:515"))
+          .pipe(Effect.flip);
+        assert.equal(capError._tag, "ProjectionStoreReadError");
+        assert.include(String(capError.cause), "Delegation lineage exceeded traversal limit");
+      }),
+  );
+
+  it.effect(
+    "deduplicates getDelegationUsage across mixed 5-level nesting and follow-up delegatedCompletion runs",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = DateTime.makeUnsafe("2026-12-01T10:30:00.000Z");
+        const projectId = ProjectId.make("project:nest-dedup");
+        const rootThread = ThreadId.make("thread:nest:0");
+
+        for (let level = 0; level < 5; level += 1) {
+          const threadId = ThreadId.make(`thread:nest:${level}`);
+          const parentThreadId = level === 0 ? null : ThreadId.make(`thread:nest:${level - 1}`);
+          yield* store.apply({
+            id: EventId.make(`evt:nest:thread:${level}`),
+            type: "thread.created",
+            threadId,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId,
+              title: `Level ${level}`,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId,
+                relationshipToParent: parentThreadId === null ? null : "subagent",
+                rootThreadId: rootThread,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+          for (let index = 0; index < 12; index += 1) {
+            const runId = RunId.make(`run:nest:${level}:${index}`);
+            const messageId = MessageId.make(`msg:nest:${level}:${index}`);
+            const parentRunId =
+              index === 0 ? undefined : RunId.make(`run:nest:${level}:${index - 1}`);
+            yield* store.apply({
+              id: EventId.make(`evt:nest:msg:${level}:${index}`),
+              type: "message.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: messageId,
+                threadId,
+                runId,
+                nodeId: null,
+                role: "user",
+                text: `Level ${level} step ${index}`,
+                attachments: [],
+                streaming: false,
+                createdBy: parentRunId === undefined ? "user" : "system",
+                creationSource: parentRunId === undefined ? "web" : "server",
+                createdAt: now,
+                updatedAt: now,
+                ...(parentRunId === undefined
+                  ? {}
+                  : { delegatedCompletion: { parentRunId, generation: index, taskIds: [] } }),
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`evt:nest:run:${level}:${index}`),
+              type: "run.created",
+              threadId,
+              runId,
+              driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: index + 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: messageId,
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                ...(level === 0 && index === 0
+                  ? {
+                      autoRouting: {
+                        taskType: "code_edit",
+                        mode: "multi-agent",
+                        strategy: "lead",
+                        reason: "lead_model",
+                      },
+                    }
+                  : {}),
+              },
+            });
+          }
+
+          if (level > 0) {
+            const parentThread = ThreadId.make(`thread:nest:${level - 1}`);
+            const parentRunId = RunId.make(`run:nest:${level - 1}:11`);
+            const subagentId = NodeId.make(`node:nest:subagent:${level}`);
+            yield* store.apply({
+              id: EventId.make(`evt:nest:sub:${level}`),
+              type: "subagent.updated",
+              threadId: parentThread,
+              runId: parentRunId,
+              nodeId: subagentId,
+              driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: subagentId,
+                threadId: parentThread,
+                runId: parentRunId,
+                parentNodeId: NodeId.make(`node:nest:parent:${level}`),
+                origin: "app_owned",
+                createdBy: "agent",
+                driver,
+                providerInstanceId,
+                providerThreadId: ProviderThreadId.make(`provider-thread:nest:${level}`),
+                childThreadId: threadId,
+                nativeTaskRef: null,
+                prompt: `Subagent ${level}`,
+                title: `Subagent ${level}`,
+                model: null,
+                status: "completed",
+                result: null,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+          }
+        }
+
+        const traced = traceSqlStatements();
+        const usage = yield* store
+          .getDelegationUsage(ThreadId.make("thread:nest:4"), RunId.make("run:nest:4:11"))
+          .pipe(Effect.withTracer(traced.tracer));
+        assert.equal(usage.autoRoot?.threadId, rootThread);
+        assert.equal(usage.autoRoot?.runId, RunId.make("run:nest:0:0"));
+        assert.equal(usage.totalRuns, 60);
+        assert.equal(usage.inRun, 4);
+        assert.equal(usage.active, 0);
+
+        const lineageQuery = traced.statements.find((statement) =>
+          statement.includes("WITH RECURSIVE lineage("),
+        );
+        const rootRunsQuery = traced.statements.find((statement) =>
+          statement.includes("WITH RECURSIVE root_runs("),
+        );
+        assert.isDefined(lineageQuery);
+        assert.isDefined(rootRunsQuery);
+
+        for (const query of [lineageQuery!, rootRunsQuery!]) {
+          const plan = (yield* sql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${query}`,
+          ))
+            .map((row) => row.detail)
+            .join("\n");
+          assert.notMatch(
+            plan,
+            /\bSCAN (?:(?:cm|cr|r|pr|ra|n|pt|s)\b|orchestration_v2_projection_\w+)/,
+          );
+        }
+      }),
+  );
 });

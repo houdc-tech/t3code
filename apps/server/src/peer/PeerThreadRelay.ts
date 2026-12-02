@@ -1,4 +1,6 @@
 import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   OrchestrationV2GetTurnItemResult,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadStreamItem,
@@ -229,7 +231,9 @@ const make = Effect.gen(function* () {
 
   const subscribe: PeerThreadRelay["Service"]["subscribe"] = (input) =>
     Stream.unwrap(
-      open(input, PEER_LINK_THREAD_STREAM_ROUTE, {}).pipe(
+      open(input, PEER_LINK_THREAD_STREAM_ROUTE, {
+        [CLIENT_CAPABILITIES_QUERY_PARAM]: AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+      }).pipe(
         Effect.map(({ label, response }) =>
           response.stream.pipe(
             Stream.timeoutOrElse({

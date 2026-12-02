@@ -2,7 +2,9 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
+  ComposerContextId,
   DEFAULT_AUTO_ORCHESTRATION_SETTINGS,
   MessageId,
   EventId,
@@ -4169,6 +4171,115 @@ it.effect("enforces under-lock multi-agent admission rules on raced message.disp
     assert.isUndefined(schemaRun?.autoRouting?.mode);
     assert.isFalse(schemaRecords.turnItems.some((item) => item.title === "Multi-Agent"));
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "accepts Lead Multi-Agent with attachments and context while rejecting legacy graph",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:multi-attachments");
+      const attachment = {
+        type: "file" as const,
+        id: ChatAttachmentId.make(
+          "thread-multi-attachments-00000000-0000-0000-0000-000000000001-txt",
+        ),
+        name: "pasted-text.txt",
+        mimeType: "text/plain;charset=utf-8",
+        sizeBytes: 3000,
+        source: { _tag: "pasted-text" as const },
+      };
+      const context = {
+        version: 1 as const,
+        records: [
+          {
+            version: 1 as const,
+            contextId: ComposerContextId.make("multi-pasted-ctx"),
+            kind: "file" as const,
+            label: attachment.name,
+            attachmentId: attachment.id,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+          },
+        ],
+      };
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:multi-attachments"),
+        threadId,
+        projectId: ProjectId.make("project:multi-attachments"),
+        title: "Multi attachments",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      const legacyRejected = yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dispatch:legacy-attachments"),
+          threadId,
+          messageId: MessageId.make("message:legacy-attachments"),
+          text: "Legacy multi with attachment",
+          attachments: [attachment],
+          context,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(RoutingDecisionForCommand, {
+            commandIds: [CommandId.make("dispatch:legacy-attachments")],
+            decision: { taskType: "code_edit", mode: "multi-agent", reason: "current_model" },
+            explicitMultiAgent: true,
+          }),
+          Effect.flip,
+        );
+      assert.equal(legacyRejected._tag, "OrchestratorCommandRejectedError");
+
+      yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("dispatch:lead-attachments"),
+          threadId,
+          messageId: MessageId.make("message:lead-attachments"),
+          text: "Lead multi with attachment",
+          attachments: [attachment],
+          context,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(RoutingDecisionForCommand, {
+            commandIds: [CommandId.make("dispatch:lead-attachments")],
+            decision: {
+              taskType: "code_edit",
+              mode: "multi-agent",
+              strategy: "lead",
+              reason: "lead_model",
+            },
+            explicitMultiAgent: true,
+          }),
+        );
+      const records = yield* projections.getThreadRecords(threadId, ["runs"]);
+      const leadRun = records.runs.find(
+        (run) => run.userMessageId === MessageId.make("message:lead-attachments"),
+      );
+      assert.deepEqual(leadRun?.autoRouting, {
+        taskType: "code_edit",
+        mode: "multi-agent",
+        strategy: "lead",
+        reason: "lead_model",
+      });
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(

@@ -236,3 +236,38 @@ it("streams Multi-Agent task graph summary, opens child thread and diff, and bui
   expect(banner.variant).toBe("warning");
   expect(banner.id).toContain(multiRun.id);
 });
+
+it("renders Lead Multi-Agent routing notice without legacy task graph toggle or query", async () => {
+  testState.autoGraphCalls = [];
+  const leadRun = makeRun("run:lead-multi", 1, {
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("antigravity"),
+      model: "gemini-pro-orchestrator-neon",
+    },
+    autoRouting: {
+      taskType: "code_edit",
+      mode: "multi-agent",
+      strategy: "lead",
+      reason: "lead_model",
+    },
+  });
+  const onSwitchToManual = vi.fn();
+
+  await using _card = await render(
+    <AutoOrchestrationRunCard
+      environmentId={environmentId}
+      threadId={threadId}
+      runs={[leadRun]}
+      turnItems={[]}
+      currentExecutionMode="multi-agent"
+      onSwitchToManual={onSwitchToManual}
+    />,
+  );
+
+  expect(testState.autoGraphCalls).toEqual([]);
+  await expect.element(page.getByText("Multi-Agent")).toBeVisible();
+  await expect.element(page.getByText(/Selected as Multi-Agent lead model/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Task graph" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Switch to Manual" }).click();
+  expect(onSwitchToManual).toHaveBeenCalledOnce();
+});

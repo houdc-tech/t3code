@@ -3,6 +3,15 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 const MODEL_KEY_PREFIX = "model:";
 const LEGACY_SECTION_KEY_PREFIX = "legacy-models:";
 const SUB_PROVIDER_SECTION_KEY_PREFIX = "sub-provider:";
+export const MODEL_PICKER_EXECUTION_MODE_AUTO_KEY = "execution-mode:auto";
+export const MODEL_PICKER_EXECUTION_MODE_MULTI_KEY = "execution-mode:multi-agent";
+export const MODEL_PICKER_EXECUTION_MODE_RESET_KEY = "execution-mode:default";
+
+export function parseModelPickerExecutionModeKey(key: string): "auto" | "multi-agent" | null {
+  if (key === MODEL_PICKER_EXECUTION_MODE_AUTO_KEY) return "auto";
+  if (key === MODEL_PICKER_EXECUTION_MODE_MULTI_KEY) return "multi-agent";
+  return null;
+}
 
 export function modelPickerModelKey(instanceId: ProviderInstanceId, slug: string): string {
   return `${MODEL_KEY_PREFIX}${instanceId.length}:${instanceId}${slug}`;

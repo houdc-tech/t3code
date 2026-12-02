@@ -2,12 +2,17 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
   EnvironmentId,
   EventId,
+  MessageId,
+  type OrchestrationV2Run,
   type OrchestrationV2StoredEvent,
   OrchestrationV2ThreadStreamItem,
   type PeerLinkThreadReadError,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -24,6 +29,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as Sse from "effect/encoding/Sse";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -327,4 +333,153 @@ it.effect("gives up on an answer whose body never arrives", () =>
       expect(yield* Fiber.join(page)).toMatchObject({ reason: "rejected", label: "Box" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "downgrades Lead Multi-Agent wire payloads for legacy peer streams while negotiating full Lead state for capable relays",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const now = DateTime.makeUnsafe(0);
+        const leadRun: OrchestrationV2Run = {
+          id: RunId.make("run:box-lead"),
+          threadId: boxThread,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+          autoRouting: {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          },
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:box-lead"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        const leadProjection = { ...boxProjection, runs: [leadRun] };
+        const live = yield* Queue.unbounded<OrchestrationV2StoredEvent, Cause.Done>();
+        const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadSnapshotWindow: () =>
+            Effect.succeed({ snapshotSequence: 7, projection: leadProjection } as never),
+          streamStoredEventsFrom: () => Stream.fromQueue(live),
+          getThreadHistoryPage: (_threadId, cursor) =>
+            Effect.succeed({
+              snapshotSequence: 7,
+              items: [],
+              hasMoreHistory: false,
+              nextCursor: cursor,
+            }),
+          getTurnItem: () => Effect.succeed({ item: null }),
+        });
+        const b = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(
+          Effect.provide(
+            Layer.merge(threads, Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
+          ),
+        );
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "read-only");
+        const resolved = yield* a.links.resolve(box.environmentId);
+        const decodeItem = Schema.decodeUnknownEffect(
+          Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
+        );
+        const http = yield* HttpClient.HttpClient;
+
+        const leadUpdateEvent: OrchestrationV2StoredEvent = {
+          sequence: 8,
+          commandId: null,
+          event: {
+            id: EventId.make("event:lead-updated"),
+            type: "run.updated",
+            threadId: boxThread,
+            runId: leadRun.id,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId,
+            occurredAt: now,
+            payload: { ...leadRun, status: "completed", completedAt: now },
+          },
+        };
+
+        // Raw GET without clientCapabilities simulates an older peer relay.
+        const legacyReceived = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const legacySub = yield* http
+          .execute(
+            HttpClientRequest.get(
+              `${b.url}${PEER_LINK_THREAD_STREAM_ROUTE}?thread=${encodeURIComponent(boxThread)}`,
+            ).pipe(HttpClientRequest.setHeaders({ authorization: `Bearer ${resolved.token}` })),
+          )
+          .pipe(
+            Effect.flatMap((response) =>
+              response.stream.pipe(
+                Stream.decodeText,
+                Stream.pipeThroughChannel(Sse.decode()),
+                Stream.runForEach((event) =>
+                  decodeItem(event.data).pipe(
+                    Effect.flatMap((item) => Queue.offer(legacyReceived, item)),
+                  ),
+                ),
+              ),
+            ),
+            Effect.scoped,
+            Effect.forkScoped,
+          );
+        const legacySnapshot = yield* Queue.take(legacyReceived);
+        expect(legacySnapshot.kind).toBe("snapshot");
+        if (legacySnapshot.kind === "snapshot") {
+          expect(legacySnapshot.projection.runs[0]?.autoRouting).toEqual({
+            taskType: "code_edit",
+            reason: "provider_priority",
+          });
+        }
+        yield* Queue.offer(live, leadUpdateEvent);
+        const legacyEvent = yield* Queue.take(legacyReceived);
+        expect(legacyEvent.kind).toBe("event");
+        if (legacyEvent.kind === "event" && legacyEvent.event.type === "run.updated") {
+          expect(legacyEvent.event.payload.autoRouting).toEqual({
+            taskType: "code_edit",
+            reason: "provider_priority",
+          });
+        }
+        yield* Fiber.interrupt(legacySub);
+
+        // PeerThreadRelay negotiates autoLeadMultiAgent and receives full Lead Multi-Agent payloads.
+        const capableReceived = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const capableSub = yield* a.relay.subscribe(input).pipe(
+          Stream.runForEach((item) => Queue.offer(capableReceived, item)),
+          Effect.forkScoped,
+        );
+        const capableSnapshot = yield* Queue.take(capableReceived);
+        expect(capableSnapshot.kind).toBe("snapshot");
+        if (capableSnapshot.kind === "snapshot") {
+          expect(capableSnapshot.projection.runs[0]?.autoRouting).toEqual({
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          });
+        }
+        yield* Queue.offer(live, leadUpdateEvent);
+        const capableEvent = yield* Queue.take(capableReceived);
+        expect(capableEvent.kind).toBe("event");
+        if (capableEvent.kind === "event" && capableEvent.event.type === "run.updated") {
+          expect(capableEvent.event.payload.autoRouting).toEqual({
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          });
+        }
+        yield* Fiber.interrupt(capableSub);
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

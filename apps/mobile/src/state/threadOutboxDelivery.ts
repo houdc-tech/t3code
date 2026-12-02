@@ -3,6 +3,7 @@ import { changeRequestTermKind } from "../lib/changeRequestTerm";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../components/ui/Dialog";
 import {
+  threadRuntimeIsActive,
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
@@ -63,6 +64,7 @@ import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { uploadComposerAttachmentShared } from "./composer-attachment-uploads";
 import { gitEnvironment } from "./git";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "./session";
+import { restoredExecutionModeSettings } from "./edit-pending-thread-message";
 import {
   confirmThreadOutboxMessageQueued,
   threadOutboxManager,
@@ -429,6 +431,7 @@ export const recoverEditedCreationAfterDelivery = Effect.fn("ThreadOutbox.recove
         ...(kept.modelSelection !== undefined ? { modelSelection: kept.modelSelection } : {}),
         ...(kept.runtimeMode !== undefined ? { runtimeMode: kept.runtimeMode } : {}),
         ...(kept.interactionMode !== undefined ? { interactionMode: kept.interactionMode } : {}),
+        ...restoredExecutionModeSettings(kept),
       });
       // Flush before removal: append only schedules persistence, leaving the queue as the sole durable copy.
       yield* storage("flush-drafts", kept.messageId, () => flushComposerDrafts());
@@ -540,6 +543,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
         ...(queuedMessage.interactionMode
           ? { interactionMode: queuedMessage.interactionMode }
           : {}),
+        ...restoredExecutionModeSettings(queuedMessage),
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
         ...(queuedMessage.creation
           ? {
@@ -867,6 +871,7 @@ export function createThreadOutboxDelivery(): {
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
     queuedMessage: QueuedThreadMessage,
     thread: EnvironmentThreadShell,
+    threadCwd: string | null,
   ) {
     const hasAccess = () =>
       readEnvironmentScope(queuedMessage.environmentId, AuthOrchestrationOperateScope);
@@ -876,7 +881,25 @@ export function createThreadOutboxDelivery(): {
     );
     if (!serverConfig) return yield* retryDelivery;
     const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
-    if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)) {
+    const outboxExecutionMode =
+      queuedMessage.executionMode ??
+      (serverConfig.environment.capabilities.autoRouting === true &&
+      usesAutoRoutingByDefault(serverConfig.settings, thread.projectId)
+        ? ("inherit" as const)
+        : undefined);
+    const activeThreadRun =
+      thread.runtime?.activeRunId !== null &&
+      thread.runtime !== null &&
+      threadRuntimeIsActive(thread.runtime);
+    const allowOutboxAutoRouting = queuedMessage.compactBeforeSend !== true && !activeThreadRun;
+    if (
+      isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId, {
+        executionMode: outboxExecutionMode,
+        allowAutoRouting: allowOutboxAutoRouting,
+        runtimeMode: settings.runtimeMode,
+        cwd: threadCwd,
+      })
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
         settings.modelSelection,
@@ -959,7 +982,20 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!currentConfig) return yield* retryDelivery;
-    if (isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId)) {
+    const currentOutboxExecutionMode =
+      queuedMessage.executionMode ??
+      (currentConfig.environment.capabilities.autoRouting === true &&
+      usesAutoRoutingByDefault(currentConfig.settings, thread.projectId)
+        ? ("inherit" as const)
+        : undefined);
+    if (
+      isModelSelectionUnavailable(currentConfig, settings.modelSelection, thread.projectId, {
+        executionMode: currentOutboxExecutionMode,
+        allowAutoRouting: allowOutboxAutoRouting,
+        runtimeMode: settings.runtimeMode,
+        cwd: threadCwd,
+      })
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         currentConfig,
         settings.modelSelection,
@@ -1085,7 +1121,20 @@ export function createThreadOutboxDelivery(): {
       },
       serverConfig.providers,
     );
-    if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, creation.projectId)) {
+    const creationExecutionMode =
+      queuedMessage.executionMode ??
+      (serverConfig.environment.capabilities.autoRouting === true &&
+      usesAutoRoutingByDefault(serverConfig.settings, creation.projectId)
+        ? ("inherit" as const)
+        : undefined);
+    if (
+      isModelSelectionUnavailable(serverConfig, settings.modelSelection, creation.projectId, {
+        executionMode: creationExecutionMode,
+        allowAutoRouting: true,
+        runtimeMode: settings.runtimeMode,
+        cwd: creation.worktreePath ?? projectCwd,
+      })
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
         settings.modelSelection,
@@ -1131,7 +1180,20 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!currentConfig) return yield* retryDelivery;
-    if (isModelSelectionUnavailable(currentConfig, settings.modelSelection, creation.projectId)) {
+    const currentCreationExecutionMode =
+      queuedMessage.executionMode ??
+      (currentConfig.environment.capabilities.autoRouting === true &&
+      usesAutoRoutingByDefault(currentConfig.settings, creation.projectId)
+        ? ("inherit" as const)
+        : undefined);
+    if (
+      isModelSelectionUnavailable(currentConfig, settings.modelSelection, creation.projectId, {
+        executionMode: currentCreationExecutionMode,
+        allowAutoRouting: true,
+        runtimeMode: settings.runtimeMode,
+        cwd: creation.worktreePath ?? projectCwd,
+      })
+    ) {
       const { title, detail } = describeUnavailableModelSelection(
         currentConfig,
         settings.modelSelection,
@@ -1456,8 +1518,18 @@ export function createThreadOutboxDelivery(): {
           ? sendQueuedCreation(nextQueuedMessage, creation, creationProjectCwd)
           : removeQueuedMessage("[thread-outbox] dropped pending task for a missing project");
       }
+      const threadCwd =
+        thread !== undefined
+          ? (thread.worktreePath ??
+            projects.find(
+              (candidate) =>
+                candidate.environmentId === nextQueuedMessage.environmentId &&
+                candidate.id === thread.projectId,
+            )?.workspaceRoot ??
+            null)
+          : null;
       return yield* thread !== undefined
-        ? sendQueuedMessage(nextQueuedMessage, thread)
+        ? sendQueuedMessage(nextQueuedMessage, thread, threadCwd)
         : retryDelivery;
     });
     return { _tag: "Dispatch", messageId, run };

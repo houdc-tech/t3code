@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import { CLIENT_CAPABILITIES_QUERY_PARAM, type ThreadId } from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -7,6 +7,7 @@ import * as Option from "effect/Option";
 import { HttpClient } from "effect/http";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
+import { CLIENT_CAPABILITIES } from "../connection/compatibility.ts";
 import type { PreparedConnection } from "../connection/model.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -35,6 +36,7 @@ export const fetchEnvironmentBoundedThreadSnapshot = Effect.fn(
       dedupeBodies: "1",
       compactIds: "1",
       deferWork: "1",
+      [CLIENT_CAPABILITIES_QUERY_PARAM]: CLIENT_CAPABILITIES,
     },
   };
   return yield* executeAuthenticatedEnvironmentHttpRequest({

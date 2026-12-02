@@ -141,6 +141,11 @@ export const ModelListRow = memo(function ModelListRow(props: {
   }
 
   return (
-    <SharedTooltipTrigger render={row} label={props.disabledReason} side="left" align="center" />
+    <SharedTooltipTrigger
+      render={<div className="w-full">{row}</div>}
+      label={props.disabledReason}
+      side="left"
+      align="center"
+    />
   );
 });

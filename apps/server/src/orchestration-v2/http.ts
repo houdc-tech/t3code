@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationReadScope,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   EnvironmentHttpApi,
   type OrchestrationProjectShell,
 } from "@t3tools/contracts";
@@ -40,7 +41,11 @@ import {
 } from "./ShellStream.ts";
 import { encodeThreadSnapshotBody } from "./threadSnapshotBody.ts";
 import { boundedSnapshotResponseFields } from "./ThreadStream.ts";
-import { projectThreadProjectionForWire } from "./WireProjection.ts";
+import {
+  parseWireClientCapabilities,
+  projectThreadProjectionForWire,
+  type WireClientCapabilities,
+} from "./WireProjection.ts";
 
 const isInvalidThreadHistoryCursorError = Schema.is(InvalidThreadHistoryCursorError);
 
@@ -128,11 +133,12 @@ export const layer = HttpApiBuilder.group(
         | "orchestration_thread_snapshot_failed"
         | "orchestration_thread_bounded_snapshot_failed"
         | "orchestration_thread_history_failed",
+      wireClient?: WireClientCapabilities,
     ) {
       return yield* threadManagement.getThreadSnapshot(threadId).pipe(
         Effect.map((snapshot) => ({
           ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
+          projection: projectThreadProjectionForWire(snapshot.projection, wireClient),
         })),
         Effect.catch(
           Effect.fnUntraced(function* (error) {
@@ -155,6 +161,7 @@ export const layer = HttpApiBuilder.group(
           typeof threadManagement.getThreadSnapshotWindow
         >[1]["anchorThreadId"],
         deferWork = false,
+        wireClient?: WireClientCapabilities,
       ) {
         return yield* threadManagement
           .getThreadSnapshotWindow(threadId, {
@@ -170,7 +177,7 @@ export const layer = HttpApiBuilder.group(
           .pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
-              projection: projectThreadProjectionForWire(snapshot.projection),
+              projection: projectThreadProjectionForWire(snapshot.projection, wireClient),
             })),
             Effect.catch(
               Effect.fnUntraced(function* (error) {
@@ -203,9 +210,13 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const wireClient = parseWireClientCapabilities(
+            args.query[CLIENT_CAPABILITIES_QUERY_PARAM],
+          );
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
+            wireClient,
           ).pipe(
             Effect.flatMap((snapshot) =>
               encodeThreadSnapshotBody({
@@ -253,11 +264,15 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const wireClient = parseWireClientCapabilities(
+            args.query[CLIENT_CAPABILITIES_QUERY_PARAM],
+          );
           const snapshot = yield* loadThreadSnapshotWindow(
             args.params.threadId,
             undefined,
             undefined,
             args.query.deferWork === "1",
+            wireClient,
           ).pipe(traceLocalHandlerWork);
           const bounded = buildBoundedThreadProjection({
             projection: snapshot.projection,

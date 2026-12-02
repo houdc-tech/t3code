@@ -39,7 +39,7 @@ export function canAttemptAutoFallback(run: OrchestrationV2Run): boolean {
   return (
     run.status === "failed" &&
     run.autoRouting !== undefined &&
-    run.autoRouting.mode !== "multi-agent" &&
+    (run.autoRouting.mode !== "multi-agent" || run.autoRouting.strategy === "lead") &&
     run.autoRouting.previousRunId === undefined &&
     run.autoManagedTask !== true
   );

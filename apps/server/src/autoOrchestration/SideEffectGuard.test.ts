@@ -391,5 +391,42 @@ describe("SideEffectGuard", () => {
         turnItems: [commandItem, errorItem],
       }),
     );
+    assert.deepEqual(
+      blockedAutoRuntimeFallback({
+        runs: [
+          {
+            ...autoRun,
+            autoRouting: {
+              taskType: "code_edit",
+              mode: "multi-agent",
+              strategy: "lead",
+              reason: "lead_model",
+            },
+          },
+        ],
+        turnItems: [commandItem, errorItem],
+      }),
+      {
+        runId,
+        tier: "irreversible_or_unknown",
+        reason: "Run executed a shell command.",
+        failureMessage: "Rate limit hit",
+      },
+    );
+    assert.isNull(
+      blockedAutoRuntimeFallback({
+        runs: [
+          {
+            ...autoRun,
+            autoRouting: {
+              taskType: "code_edit",
+              mode: "multi-agent",
+              reason: "provider_priority",
+            },
+          },
+        ],
+        turnItems: [commandItem, errorItem],
+      }),
+    );
   });
 });

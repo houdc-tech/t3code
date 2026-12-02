@@ -1,13 +1,18 @@
 import {
+  type AutoRoutingDecision,
+  isAntigravityOrchestratorModel,
+  isProviderAvailable,
   isRuntimeModeAbove,
   managedRuntimeModeCeilingMessage,
   ModelSelection,
   OrchestrationV2AppThread,
   ProjectId,
   ProviderInstanceId,
+  resolveProjectProviderInstanceEnabled,
   RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -72,6 +77,7 @@ export interface RuntimePolicyV2Shape {
   readonly resolve: (input: {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
+    readonly autoRouting?: AutoRoutingDecision | undefined;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -150,17 +156,79 @@ export const layerFromProjectStore: Layer.Layer<
     const projects = yield* ProjectStore.ProjectStoreV2;
     const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+    const serverSettings = yield* ServerSettings.ServerSettingsService;
     // The same ceiling the orchestrator enforces, fixed for the server's life.
-    const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
+    const { managedPolicy } = serverSettings;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
         yield* refuseAboveCeiling(managedPolicy, input.thread);
         const instance = yield* providerInstances.getInstance(input.modelSelection.instanceId);
-        const supportedRuntimeModes =
-          instance === undefined
-            ? undefined
-            : (yield* instance.snapshot.getSnapshot).supportedRuntimeModes;
+        const instanceSnapshot =
+          instance === undefined ? undefined : yield* instance.snapshot.getSnapshot;
+        const supportedRuntimeModes = instanceSnapshot?.supportedRuntimeModes;
+        const driverKind = instance?.driverKind ?? instanceSnapshot?.driver;
+        const isLeadMultiAgent =
+          input.autoRouting?.mode === "multi-agent" && input.autoRouting.strategy === "lead";
+        const isAntigravityOrchestrator =
+          driverKind === "antigravity" &&
+          isAntigravityOrchestratorModel(input.modelSelection.model);
+        let orchestrationCollaboration:
+          | ProviderAdapter.ProviderOrchestrationCollaborationMode
+          | undefined;
+        let orchestrationReviewPolicy:
+          | ProviderAdapter.ProviderOrchestrationReviewPolicy
+          | undefined;
+        const isDelegatedChildThread =
+          input.thread.lineage.relationshipToParent === "subagent" ||
+          input.thread.delegatedFrom != null;
+        if (!isDelegatedChildThread && (isLeadMultiAgent || isAntigravityOrchestrator)) {
+          const settings = yield* serverSettings.getSettings.pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (settings !== undefined) {
+            const effective = resolveProjectSettings(settings, input.thread.projectId).settings;
+            const policy = effective.autoOrchestration;
+            if (policy.enabled) {
+              let hasOtherEligibleProvider = false;
+              if (policy.allowCrossProviderDelegation) {
+                const instances = yield* providerInstances.listInstances;
+                for (const other of instances) {
+                  if (other.instanceId === input.modelSelection.instanceId) continue;
+                  const otherSnapshot = yield* other.snapshot.getSnapshot;
+                  if (
+                    isProviderAvailable(otherSnapshot) &&
+                    otherSnapshot.enabled &&
+                    otherSnapshot.installed &&
+                    otherSnapshot.status !== "disabled" &&
+                    otherSnapshot.status !== "error" &&
+                    otherSnapshot.auth.status !== "unauthenticated" &&
+                    resolveProjectProviderInstanceEnabled(
+                      effective,
+                      input.thread.projectId,
+                      other.instanceId,
+                    ) &&
+                    policy.providerPolicies[other.instanceId]?.enabledForAuto !== false
+                  ) {
+                    hasOtherEligibleProvider = true;
+                    break;
+                  }
+                }
+              }
+              if (policy.allowCrossProviderDelegation && hasOtherEligibleProvider) {
+                orchestrationCollaboration = "cross-provider";
+              } else if (isLeadMultiAgent) {
+                orchestrationCollaboration = "multi-agent";
+              }
+              if (orchestrationCollaboration !== undefined) {
+                orchestrationReviewPolicy = {
+                  mode: policy.reviewPolicy,
+                  maxReviewRounds: policy.maxReviewRounds,
+                };
+              }
+            }
+          }
+        }
         const cwd =
           input.thread.worktreePath ??
           (yield* projects.get(input.thread.projectId).pipe(
@@ -205,6 +273,8 @@ export const layerFromProjectStore: Layer.Layer<
           cwd,
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
+          ...(orchestrationCollaboration === undefined ? {} : { orchestrationCollaboration }),
+          ...(orchestrationReviewPolicy === undefined ? {} : { orchestrationReviewPolicy }),
         });
       }),
     });

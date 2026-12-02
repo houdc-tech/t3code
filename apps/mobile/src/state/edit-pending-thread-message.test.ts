@@ -1,19 +1,55 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { CommandId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
+
+const projectId = ProjectId.make("project-auto");
+const makeAutoServerConfig = () => ({
+  settings: {
+    ...DEFAULT_SERVER_SETTINGS,
+    autoOrchestration: {
+      ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+      enabled: true,
+      defaultExecutionMode: "auto" as const,
+    },
+  },
+});
 
 const state = vi.hoisted(() => ({
   dispatching: {} as Record<string, true>,
   held: {} as Record<string, true>,
+  shells: [] as Array<{ environmentId: EnvironmentId; id: ThreadId; projectId: ProjectId }>,
+  serverConfig: null as ReturnType<typeof makeAutoServerConfig> | null,
   draft: { text: "Existing draft", attachments: [] as { id: string }[] },
   confirm: vi.fn(async () => true),
   remove: vi.fn(async () => true),
   flush: vi.fn(async () => {}),
+  updateSettings: vi.fn(),
 }));
 vi.mock("./atom-registry", () => ({
   appAtomRegistry: {
-    get: (atom: string) => (atom === "dispatching" ? state.dispatching : state.held),
+    get: (atom: string) => {
+      if (atom === "dispatching") return state.dispatching;
+      if (atom === "editing") return state.held;
+      if (atom === "shells") return state.shells;
+      if (typeof atom === "string" && atom.startsWith("config:")) return state.serverConfig;
+      return undefined;
+    },
   },
+}));
+vi.mock("./server", () => ({
+  serverEnvironment: {
+    configValueAtom: (environmentId: EnvironmentId) => `config:${environmentId}`,
+  },
+}));
+vi.mock("./threads", () => ({
+  environmentThreadShells: { threadShellsAtom: "shells" },
 }));
 vi.mock("./use-thread-outbox", () => ({
   dispatchingQueuedMessageIdsAtom: "dispatching",
@@ -39,7 +75,7 @@ vi.mock("./use-composer-drafts", () => ({
       attachments: [...state.draft.attachments, ...message.attachments],
     };
   },
-  updateComposerDraftSettings: () => {},
+  updateComposerDraftSettings: state.updateSettings,
   flushComposerDrafts: state.flush,
   undoComposerDraftMerge: async (_key: string, snapshot: typeof state.draft) => {
     state.draft = snapshot;
@@ -69,6 +105,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   state.dispatching = {};
   state.held = {};
+  state.shells = [{ environmentId: message.environmentId, id: message.threadId, projectId }];
+  state.serverConfig = null;
   state.draft = { text: "Existing draft", attachments: [] };
   state.confirm.mockResolvedValue(true);
   state.remove.mockResolvedValue(true);
@@ -105,5 +143,35 @@ describe("editing a pending message", () => {
     state.remove.mockResolvedValueOnce(false);
     expect(await editPendingThreadMessage(message)).toBe(false);
     expect(state.draft.text).toBe("Existing draft");
+  });
+  it("restores executionMode and resolves missing executionModeDefault from live project settings", async () => {
+    state.serverConfig = makeAutoServerConfig();
+    const legacyManual: QueuedThreadMessage = {
+      ...message,
+      executionMode: "manual",
+    };
+    expect(await editPendingThreadMessage(legacyManual)).toBe(true);
+    expect(state.updateSettings).toHaveBeenCalledWith(
+      `${message.environmentId}:${message.threadId}`,
+      expect.objectContaining({
+        executionMode: "manual",
+        executionModeDefault: "auto",
+      }),
+    );
+
+    state.updateSettings.mockClear();
+    const explicitDefaultManual: QueuedThreadMessage = {
+      ...message,
+      executionMode: "manual",
+      executionModeDefault: "multi-agent",
+    };
+    expect(await editPendingThreadMessage(explicitDefaultManual)).toBe(true);
+    expect(state.updateSettings).toHaveBeenCalledWith(
+      `${message.environmentId}:${message.threadId}`,
+      expect.objectContaining({
+        executionMode: "manual",
+        executionModeDefault: "multi-agent",
+      }),
+    );
   });
 });

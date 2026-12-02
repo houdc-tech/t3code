@@ -19,11 +19,13 @@ import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   ComposerContextId,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
   RuntimeRequestId,
+  type ServerConfig,
   ThreadId,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ShellSnapshot,
@@ -200,6 +202,8 @@ import {
   archiveCloudComposerDrafts,
   clearComposerDraftContent,
   clearComposerDraftContentState,
+  resolveDraftExecutionMode,
+  subscribeComposerDraftExecutionModeReconciliation,
   subscribeComposerDraftModelReconciliation,
   clearComposerDraftsEnvironment,
   ComposerDraftPersistenceError,
@@ -2929,5 +2933,230 @@ describe("mobile composer drafts", () => {
       },
     });
     expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("resets stale executionMode overrides when project defaultExecutionMode changes", async () => {
+    const drafts = await import("./use-composer-drafts");
+
+    expect(
+      drafts.resolveDraftExecutionMode(
+        { executionMode: "manual", executionModeDefault: "auto" },
+        "auto",
+      ),
+    ).toBe("manual");
+
+    expect(
+      drafts.resolveDraftExecutionMode(
+        { executionMode: "manual", executionModeDefault: "auto" },
+        "multi-agent",
+      ),
+    ).toBe("multi-agent");
+
+    expect(drafts.resolveDraftExecutionMode({}, "auto")).toBe("auto");
+  });
+
+  it("clears stale executionMode overrides across thread and new-task drafts so reverting default does not resurrect them", () => {
+    const environmentId = EnvironmentId.make("env-exec-reconcile");
+    const primaryProjectId = v2ThreadShell.projectId;
+    const otherProjectId = ProjectId.make("project-other");
+    const threadId = ThreadId.make("thread-exec-primary");
+    const otherThreadId = ThreadId.make("thread-exec-other");
+    const threadKey = `${environmentId}:${threadId}`;
+    const otherThreadKey = `${environmentId}:${otherThreadId}`;
+
+    const tasks: Array<() => void> = [];
+    const registry = AtomRegistry.make({
+      scheduleTask: (task) => {
+        tasks.push(task);
+        return () => {};
+      },
+    });
+    onTestFinished(() => registry.dispose());
+    const flush = () => {
+      for (let task = tasks.shift(); task !== undefined; task = tasks.shift()) task();
+    };
+
+    const shellStateAtom = Atom.make<EnvironmentShellState>({
+      ...EMPTY_SHELL_STATE,
+      status: "live",
+      snapshot: Option.some({
+        ...v2ShellSnapshot,
+        threads: [
+          { ...v2ThreadShell, id: threadId, projectId: primaryProjectId },
+          { ...v2ThreadShell, id: otherThreadId, projectId: otherProjectId },
+        ],
+      }),
+    });
+    const shellResultAtom = Atom.map(shellStateAtom, AsyncResult.success);
+    const snapshotAtom = createEnvironmentSnapshotAtom(() => shellResultAtom)(environmentId);
+    const catalogValueAtom = Atom.make({
+      isReady: true,
+      entries: new Map([
+        [
+          environmentId,
+          {
+            target: new PrimaryConnectionTarget({
+              environmentId,
+              label: "Environment",
+              httpBaseUrl: "https://example.test",
+              wsBaseUrl: "wss://example.test",
+            }),
+            profile: Option.none(),
+            enabled: true,
+          },
+        ],
+      ]),
+    });
+    const shells = createEnvironmentThreadShellAtoms({
+      catalogValueAtom,
+      connectionPhaseAtom: () => Atom.make("connected" as const),
+      snapshotAtom: () => snapshotAtom,
+      hiddenThreadTagsAtom: () => Atom.make(null),
+    });
+
+    const makeConfig = (primaryDefault: "auto" | "multi-agent", autoRoutingEnabled = true) =>
+      ({
+        environment: { capabilities: { autoRouting: autoRoutingEnabled } },
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          autoOrchestration: {
+            ...DEFAULT_SERVER_SETTINGS.autoOrchestration,
+            enabled: true,
+            defaultExecutionMode: "auto" as const,
+          },
+          projectSettingsOverrides: {
+            [primaryProjectId]: {
+              autoOrchestration: {
+                defaultExecutionMode: primaryDefault,
+              },
+            },
+            [otherProjectId]: {
+              autoOrchestration: {
+                defaultExecutionMode: "auto" as const,
+              },
+            },
+          },
+        },
+      }) as unknown as ServerConfig;
+
+    // Missing config keeps the override until the environment config actually loads.
+    const serverConfigsAtom = Atom.make<ReadonlyMap<EnvironmentId, ServerConfig>>(new Map());
+
+    const newTaskKey = createNewTaskDraft({
+      environmentId,
+      projectId: primaryProjectId,
+    });
+    updateComposerDraftSettings(threadKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+    updateComposerDraftSettings(newTaskKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+    updateComposerDraftSettings(otherThreadKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+
+    onTestFinished(
+      subscribeComposerDraftExecutionModeReconciliation({
+        registry,
+        threadShellAtom: shells.threadShellAtom,
+        threadRefsAtom: shells.threadRefsAtom,
+        serverConfigsAtom,
+      }),
+    );
+    flush();
+
+    expect(getComposerDraftSnapshot(threadKey).executionMode).toBe("manual");
+    expect(getComposerDraftSnapshot(newTaskKey).executionMode).toBe("manual");
+
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto")]]));
+    flush();
+
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(threadKey), "auto")).toBe("manual");
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(newTaskKey), "auto")).toBe("manual");
+
+    // Default changes Auto -> Multi-Agent: clear stale primary overrides, keep other project intact.
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("multi-agent")]]));
+    flush();
+
+    expect(getComposerDraftSnapshot(threadKey).executionMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(threadKey).executionModeDefault).toBeUndefined();
+    expect(getComposerDraftSnapshot(newTaskKey).executionMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(newTaskKey).executionModeDefault).toBeUndefined();
+    expect(getComposerDraftSnapshot(otherThreadKey).executionMode).toBe("manual");
+    expect(getComposerDraftSnapshot(otherThreadKey).executionModeDefault).toBe("auto");
+
+    // Default reverts Multi-Agent -> Auto: cleared overrides must NOT resurrect as Manual.
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto")]]));
+    flush();
+
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(threadKey), "auto")).toBe("auto");
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(newTaskKey), "auto")).toBe("auto");
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(otherThreadKey), "auto")).toBe(
+      "manual",
+    );
+
+    // Loaded config reporting autoRouting: false clears overrides so returning support stays on default.
+    updateComposerDraftSettings(threadKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+    updateComposerDraftSettings(newTaskKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(threadKey), "auto")).toBe("manual");
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(newTaskKey), "auto")).toBe("manual");
+
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto", false)]]));
+    flush();
+
+    expect(getComposerDraftSnapshot(threadKey).executionMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(threadKey).executionModeDefault).toBeUndefined();
+    expect(getComposerDraftSnapshot(newTaskKey).executionMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(newTaskKey).executionModeDefault).toBeUndefined();
+
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto", true)]]));
+    flush();
+
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(threadKey), "auto")).toBe("auto");
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(newTaskKey), "auto")).toBe("auto");
+
+    // Existing-thread override still clears on autoRouting: false even before its thread shell loads.
+    const missingShellThreadId = ThreadId.make("thread-exec-missing-shell");
+    const missingShellKey = `${environmentId}:${missingShellThreadId}`;
+    updateComposerDraftSettings(missingShellKey, {
+      executionMode: "manual",
+      executionModeDefault: "auto",
+    });
+    expect(getComposerDraftSnapshot(missingShellKey).executionMode).toBe("manual");
+
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto", false)]]));
+    flush();
+
+    expect(getComposerDraftSnapshot(missingShellKey).executionMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(missingShellKey).executionModeDefault).toBeUndefined();
+
+    // When both capability and the thread shell subsequently load, Manual must NOT revive.
+    const currentSnapshot = Option.getOrThrow(registry.get(shellStateAtom).snapshot);
+    registry.set(shellStateAtom, {
+      ...registry.get(shellStateAtom),
+      snapshot: Option.some({
+        ...currentSnapshot,
+        threads: [
+          ...currentSnapshot.threads,
+          { ...v2ThreadShell, id: missingShellThreadId, projectId: primaryProjectId },
+        ],
+      }),
+    });
+    registry.set(serverConfigsAtom, new Map([[environmentId, makeConfig("auto", true)]]));
+    flush();
+
+    expect(resolveDraftExecutionMode(getComposerDraftSnapshot(missingShellKey), "auto")).toBe(
+      "auto",
+    );
   });
 });

@@ -18,6 +18,8 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   EnvironmentId,
@@ -42,8 +44,10 @@ import {
   type AuthAccessStreamEvent,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadStreamItem,
   type OrchestrationProjectShell,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -71,7 +75,10 @@ import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as Ws from "./ws.ts";
 import { RpcGroup, RpcMessage, RpcServer } from "effect/rpc";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcTest from "effect/rpc/RpcTest";
+import * as Socket from "effect/socket/Socket";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
@@ -112,6 +119,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
@@ -3435,4 +3443,495 @@ it.effect(
       ).pipe(Effect.flip);
       assert.equal(denied._tag, "EnvironmentAuthorizationError");
     }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+function makeLeadPeerStreamFixture() {
+  const peerThreadId = ThreadId.make("thread:peer-lead");
+  const peerEnvId = EnvironmentId.make("env-peer-lead");
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const now = DateTime.makeUnsafe("2026-12-01T12:00:00.000Z");
+  const leadRun: OrchestrationV2Run = {
+    id: RunId.make("run:peer-lead"),
+    threadId: peerThreadId,
+    ordinal: 1,
+    providerInstanceId,
+    modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+    autoRouting: {
+      taskType: "code_edit",
+      mode: "multi-agent",
+      strategy: "lead",
+      reason: "lead_model",
+    },
+    providerThreadId: null,
+    userMessageId: MessageId.make("msg:peer-lead"),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "running",
+    requestedAt: now,
+    startedAt: now,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  const baseProjection = idleThreadProjection(
+    liveThreadShell(peerThreadId, { activeRunId: leadRun.id }),
+  );
+  const streamItems: ReadonlyArray<OrchestrationV2ThreadStreamItem> = [
+    {
+      kind: "snapshot",
+      snapshotSequence: 1,
+      projection: { ...baseProjection, runs: [leadRun] },
+    },
+    {
+      kind: "event",
+      sequence: 2,
+      event: {
+        id: EventId.make("evt:peer-lead-run"),
+        type: "run.updated",
+        threadId: peerThreadId,
+        runId: leadRun.id,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId,
+        occurredAt: now,
+        payload: { ...leadRun, status: "completed", completedAt: now },
+      },
+    },
+  ];
+  return { peerEnvId, peerThreadId, streamItems };
+}
+
+it.effect(
+  "peerLinksSubscribeThread downgrades Lead Multi-Agent items for legacy WS clients only",
+  () =>
+    Effect.gen(function* () {
+      const { peerEnvId, peerThreadId, streamItems } = makeLeadPeerStreamFixture();
+      const peerSubscribeRpcs = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (
+            tag,
+          ): tag is Exclude<
+            keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+            typeof WS_METHODS.peerLinksSubscribeThread
+          > => tag !== WS_METHODS.peerLinksSubscribeThread,
+        ),
+      );
+      const makePeerSubscribeClient = (wireClient: { readonly autoLeadMultiAgent?: boolean }) =>
+        Effect.gen(function* () {
+          const serverBrowser = yield* ServerBrowser.ServerBrowser;
+          return yield* RpcTest.makeClient(peerSubscribeRpcs).pipe(
+            Effect.provide(
+              layerWsRpc(
+                {
+                  sessionId: AuthSessionId.make("peer-subscribe-test"),
+                  subject: "peer-subscribe-test",
+                  method: "browser-session-cookie",
+                  scopes: [AuthOrchestrationReadScope],
+                },
+                {},
+                serverBrowser,
+                () => Effect.void,
+                { secretReferences: true },
+                wireClient,
+              ).pipe(
+                Layer.provide(
+                  Layer.merge(
+                    Layer.mergeAll(
+                      layerUnusedConfigRpcServices,
+                      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+                      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+                      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+                      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+                      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+                      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                        namedProjectsRoot: "/unused",
+                      }),
+                      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+                      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+                      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+                      Layer.mock(Workflows.Workflows)({}),
+                      ServerSettings.layerTest({}),
+                      Layer.mock(AutoOrchestrationStore.AutoOrchestrationStore)({ durable: false }),
+                    ),
+                    Layer.mock(PeerThreadRelay.PeerThreadRelay)({
+                      subscribe: () => Stream.fromIterable(streamItems),
+                    }),
+                  ),
+                ),
+                Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+              ),
+            ),
+          );
+        });
+
+      const legacyClient = yield* makePeerSubscribeClient({});
+      const legacyItems = Array.from(
+        yield* Stream.runCollect(
+          legacyClient[WS_METHODS.peerLinksSubscribeThread]({
+            environmentId: peerEnvId,
+            threadId: peerThreadId,
+          }),
+        ),
+      );
+      assert.equal(legacyItems.length, 2);
+      const legacySnapshot = legacyItems[0]!;
+      assert.equal(legacySnapshot.kind, "snapshot");
+      if (legacySnapshot.kind === "snapshot") {
+        assert.deepEqual(legacySnapshot.projection.runs[0]?.autoRouting, {
+          taskType: "code_edit",
+          reason: "provider_priority",
+        });
+      }
+      const legacyEvent = legacyItems[1]!;
+      assert.equal(legacyEvent.kind, "event");
+      if (legacyEvent.kind === "event") {
+        assert.equal(legacyEvent.event.type, "run.updated");
+        if (legacyEvent.event.type === "run.updated") {
+          assert.deepEqual(legacyEvent.event.payload.autoRouting, {
+            taskType: "code_edit",
+            reason: "provider_priority",
+          });
+        }
+      }
+
+      const capableClient = yield* makePeerSubscribeClient({ autoLeadMultiAgent: true });
+      const capableItems = Array.from(
+        yield* Stream.runCollect(
+          capableClient[WS_METHODS.peerLinksSubscribeThread]({
+            environmentId: peerEnvId,
+            threadId: peerThreadId,
+          }),
+        ),
+      );
+      assert.equal(capableItems.length, 2);
+      const capableSnapshot = capableItems[0]!;
+      assert.equal(capableSnapshot.kind, "snapshot");
+      if (capableSnapshot.kind === "snapshot") {
+        assert.deepEqual(capableSnapshot.projection.runs[0]?.autoRouting, {
+          taskType: "code_edit",
+          mode: "multi-agent",
+          strategy: "lead",
+          reason: "lead_model",
+        });
+      }
+      const capableEvent = capableItems[1]!;
+      assert.equal(capableEvent.kind, "event");
+      if (capableEvent.kind === "event") {
+        assert.equal(capableEvent.event.type, "run.updated");
+        if (capableEvent.event.type === "run.updated") {
+          assert.deepEqual(capableEvent.event.payload.autoRouting, {
+            taskType: "code_edit",
+            mode: "multi-agent",
+            strategy: "lead",
+            reason: "lead_model",
+          });
+        }
+      }
+    }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+it.live("peerLinksSubscribeThread negotiates clientCapabilities during WebSocket upgrade", () =>
+  Effect.gen(function* () {
+    const { peerEnvId, peerThreadId, streamItems } = makeLeadPeerStreamFixture();
+    const services = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      Layer.mock(ServerBrowser.ServerBrowser)({
+        profileReporter: Effect.succeed(() => Effect.void),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("peer-subscribe-upgrade-test"),
+            subject: "peer-subscribe-upgrade-test",
+            method: "browser-session-cookie",
+            scopes: [AuthOrchestrationReadScope],
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "peer-subscribe-upgrade-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () => Effect.void,
+        awaitInvalidation: () => Effect.never,
+      }),
+      Layer.mock(AnalyticsService.AnalyticsService)({
+        recordOwners: () => Effect.void,
+        record: () => Effect.succeed(true),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: process.cwd(),
+      }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(Workflows.Workflows)({}),
+      Layer.mock(VcsProcess.VcsProcess)({
+        run: (input) =>
+          Effect.fail(
+            new VcsProcessSpawnError({
+              operation: input.operation,
+              command: input.command,
+              cwd: input.cwd,
+              cause: "No VCS commands in the upgrade fixture",
+            }),
+          ),
+      }),
+      ProviderInstallationGate.layer,
+      FetchHttpClient.layer,
+      Layer.mock(PeerThreadRelay.PeerThreadRelay)({
+        subscribe: () => Stream.fromIterable(streamItems),
+      }),
+    );
+    const context = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, {
+            host: "127.0.0.1",
+            port: 0,
+          }),
+        ),
+        Layer.provide(services),
+        Layer.provide(layerConfigSources),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+
+    const collectOverWebSocket = (clientCapabilities?: string) => {
+      const socketUrl = new URL(`${origin}/ws`);
+      socketUrl.searchParams.set(
+        ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+        String(ORCHESTRATION_PROTOCOL_VERSION),
+      );
+      if (clientCapabilities !== undefined) {
+        socketUrl.searchParams.set(CLIENT_CAPABILITIES_QUERY_PARAM, clientCapabilities);
+      }
+      const protocolLayer = RpcClient.layerProtocolSocket({
+        retryTransientErrors: false,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Socket.layerWebSocket(socketUrl.toString()).pipe(
+              Layer.provide(
+                Layer.succeed(
+                  Socket.WebSocketConstructor,
+                  (targetUrl) =>
+                    new WebSocket(targetUrl, {
+                      origin: "t3code://app",
+                    }) as unknown as globalThis.WebSocket,
+                ),
+              ),
+            ),
+            RpcSerialization.layerJson,
+          ),
+        ),
+      );
+      return Effect.gen(function* () {
+        const client = yield* RpcClient.make(WsRpcGroup);
+        return Array.from(
+          yield* Stream.runCollect(
+            client[WS_METHODS.peerLinksSubscribeThread]({
+              environmentId: peerEnvId,
+              threadId: peerThreadId,
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(protocolLayer), Effect.scoped);
+    };
+
+    const legacyItems = yield* collectOverWebSocket();
+    assert.equal(legacyItems.length, 2);
+    const legacySnapshot = legacyItems[0]!;
+    assert.equal(legacySnapshot.kind, "snapshot");
+    if (legacySnapshot.kind === "snapshot") {
+      assert.deepEqual(legacySnapshot.projection.runs[0]?.autoRouting, {
+        taskType: "code_edit",
+        reason: "provider_priority",
+      });
+    }
+    const legacyEvent = legacyItems[1]!;
+    assert.equal(legacyEvent.kind, "event");
+    if (legacyEvent.kind === "event") {
+      assert.equal(legacyEvent.event.type, "run.updated");
+      if (legacyEvent.event.type === "run.updated") {
+        assert.deepEqual(legacyEvent.event.payload.autoRouting, {
+          taskType: "code_edit",
+          reason: "provider_priority",
+        });
+      }
+    }
+
+    const capableItems = yield* collectOverWebSocket(AUTO_LEAD_MULTI_AGENT_CAPABILITY);
+    assert.equal(capableItems.length, 2);
+    const capableSnapshot = capableItems[0]!;
+    assert.equal(capableSnapshot.kind, "snapshot");
+    if (capableSnapshot.kind === "snapshot") {
+      assert.deepEqual(capableSnapshot.projection.runs[0]?.autoRouting, {
+        taskType: "code_edit",
+        mode: "multi-agent",
+        strategy: "lead",
+        reason: "lead_model",
+      });
+    }
+    const capableEvent = capableItems[1]!;
+    assert.equal(capableEvent.kind, "event");
+    if (capableEvent.kind === "event") {
+      assert.equal(capableEvent.event.type, "run.updated");
+      if (capableEvent.event.type === "run.updated") {
+        assert.deepEqual(capableEvent.event.payload.autoRouting, {
+          taskType: "code_edit",
+          mode: "multi-agent",
+          strategy: "lead",
+          reason: "lead_model",
+        });
+      }
+    }
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "subscribeAutoGraph receives AutoOrchestrationStore across the WebSocket route boundary",
+  () =>
+    Effect.gen(function* () {
+      const ownerThreadId = ThreadId.make("thread-auto-ws-route");
+      const runId = RunId.make("run-auto-ws-route");
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.mock(ServerBrowser.ServerBrowser)({
+          profileReporter: Effect.succeed(() => Effect.void),
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("auto-graph-ws-route-test"),
+              subject: "auto-graph-ws-route-test",
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope],
+            }),
+        }),
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "auto-graph-ws-route-test",
+          legacyCookieName: undefined,
+          markConnected: () => Effect.void,
+          markDisconnected: () => Effect.void,
+          awaitInvalidation: () => Effect.never,
+        }),
+        Layer.mock(AnalyticsService.AnalyticsService)({
+          recordOwners: () => Effect.void,
+          record: () => Effect.succeed(true),
+        }),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: process.cwd(),
+        }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(Workflows.Workflows)({}),
+        Layer.mock(VcsProcess.VcsProcess)({
+          run: (input) =>
+            Effect.fail(
+              new VcsProcessSpawnError({
+                operation: input.operation,
+                command: input.command,
+                cwd: input.cwd,
+                cause: "No VCS commands in the upgrade fixture",
+              }),
+            ),
+        }),
+        ProviderInstallationGate.layer,
+        FetchHttpClient.layer,
+        Layer.mock(AutoOrchestrationStore.AutoOrchestrationStore)({
+          durable: false,
+          subscribeGraph: (requestedRunId) =>
+            requestedRunId === runId
+              ? Stream.make({
+                  runId,
+                  threadId: ownerThreadId,
+                  revision: 1,
+                  startedAtMs: 1_000,
+                  phase: "completed",
+                  plan: {
+                    tasks: [
+                      {
+                        id: "impl",
+                        title: "Forwarded store task",
+                        task: "Verify route boundary",
+                        kind: "implementation",
+                        dependsOn: [],
+                        ownedPaths: ["src/app.ts"],
+                      },
+                    ],
+                  },
+                  tasks: [
+                    {
+                      id: "impl",
+                      status: "completed",
+                      result: "Forwarded cleanly",
+                    },
+                  ],
+                })
+              : Stream.make(undefined),
+        }),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(
+            NodeHttpServer.layer(NodeHttp.createServer, {
+              host: "127.0.0.1",
+              port: 0,
+            }),
+          ),
+          Layer.provide(services),
+          Layer.provide(layerConfigSources),
+        ),
+      );
+      const server = Context.get(context, HttpServer.HttpServer);
+      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+      const socketUrl = new URL(`${origin}/ws`);
+      socketUrl.searchParams.set(
+        ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+        String(ORCHESTRATION_PROTOCOL_VERSION),
+      );
+      const protocolLayer = RpcClient.layerProtocolSocket({
+        retryTransientErrors: false,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Socket.layerWebSocket(socketUrl.toString()).pipe(
+              Layer.provide(
+                Layer.succeed(
+                  Socket.WebSocketConstructor,
+                  (targetUrl) =>
+                    new WebSocket(targetUrl, {
+                      origin: "t3code://app",
+                    }) as unknown as globalThis.WebSocket,
+                ),
+              ),
+            ),
+            RpcSerialization.layerJson,
+          ),
+        ),
+      );
+      const items = yield* Effect.gen(function* () {
+        const client = yield* RpcClient.make(WsRpcGroup);
+        return Array.from(
+          yield* Stream.runCollect(
+            client[ORCHESTRATION_V2_WS_METHODS.subscribeAutoGraph]({
+              threadId: ownerThreadId,
+              runId,
+            }),
+          ),
+        );
+      }).pipe(Effect.provide(protocolLayer), Effect.scoped);
+      assert.equal(items.length, 1);
+      assert.equal(items[0]?.runId, runId);
+      assert.equal(items[0]?.tasks[0]?.title, "Forwarded store task");
+    }).pipe(Effect.scoped),
 );

@@ -233,6 +233,7 @@ import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapsh
 import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  t3CollaborationInstructions,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
@@ -2599,6 +2600,8 @@ export function makeClaudeQueryOptions(input: {
   readonly agentFeedback?: AgentFeedbackMode;
   /** The thread's T3 MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
+  readonly orchestrationCollaboration?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationCollaboration"];
+  readonly orchestrationReviewPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationReviewPolicy"];
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2763,12 +2766,21 @@ export function makeClaudeQueryOptions(input: {
         }) +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-              CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-              (deviceInstructions
-                ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                : "")),
+            : (() => {
+                const collaboration = t3CollaborationInstructions(
+                  input.orchestrationCollaboration,
+                  input.orchestrationReviewPolicy,
+                );
+                return (
+                  T3_CODE_ORCHESTRATION_INSTRUCTIONS +
+                  CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+                  CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+                  (deviceInstructions
+                    ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
+                    : "") +
+                  (collaboration ? `\n${collaboration}\n` : "")
+                );
+              })()),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
@@ -4193,9 +4205,13 @@ export function claudeEffectiveQueryPolicyKey(
   },
   // Folders are fixed when a query starts, so a changed list needs a new one.
   workspace?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["workspace"],
+  orchestrationCollaboration?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationCollaboration"],
+  orchestrationReviewPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy["orchestrationReviewPolicy"],
 ): string {
   return JSON.stringify({
     workspace,
+    orchestrationCollaboration,
+    orchestrationReviewPolicy,
     runtimePolicy: claudeRuntimeQueryPolicyKey({
       ...queryPolicy,
       ...(mcpOverrides.allowedTools === undefined
@@ -14212,6 +14228,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             queryPolicy,
             mcpOverrides,
             turnInput.runtimePolicy.workspace,
+            turnInput.runtimePolicy.orchestrationCollaboration,
+            turnInput.runtimePolicy.orchestrationReviewPolicy,
           );
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -14422,6 +14440,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+            ...(turnInput.runtimePolicy.orchestrationCollaboration === undefined
+              ? {}
+              : { orchestrationCollaboration: turnInput.runtimePolicy.orchestrationCollaboration }),
+            ...(turnInput.runtimePolicy.orchestrationReviewPolicy === undefined
+              ? {}
+              : { orchestrationReviewPolicy: turnInput.runtimePolicy.orchestrationReviewPolicy }),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}

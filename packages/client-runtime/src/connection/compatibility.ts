@@ -1,6 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import {
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -8,6 +9,12 @@ import {
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
+
+export const CLIENT_CAPABILITIES = [
+  SETTINGS_SECRET_REFERENCES_CAPABILITY,
+  HTTP_USAGE_LIMIT_SOURCES_CAPABILITY,
+  AUTO_LEAD_MULTI_AGENT_CAPABILITY,
+].join(",");
 
 import { ConnectionBlockedError } from "./model.ts";
 
@@ -51,9 +58,6 @@ function canSelfUpdate(descriptor: ExecutionEnvironmentDescriptor): boolean {
 export function appendOrchestrationProtocol(socketUrl: string): string {
   const url = new URL(socketUrl);
   url.searchParams.set(ORCHESTRATION_PROTOCOL_QUERY_PARAM, String(ORCHESTRATION_PROTOCOL_VERSION));
-  url.searchParams.set(
-    CLIENT_CAPABILITIES_QUERY_PARAM,
-    [SETTINGS_SECRET_REFERENCES_CAPABILITY, HTTP_USAGE_LIMIT_SOURCES_CAPABILITY].join(","),
-  );
+  url.searchParams.set(CLIENT_CAPABILITIES_QUERY_PARAM, CLIENT_CAPABILITIES);
   return url.toString();
 }

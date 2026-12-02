@@ -43,6 +43,7 @@ import {
   ServerAuthSessionMethod,
 } from "./auth.ts";
 import {
+  CLIENT_CAPABILITIES_QUERY_PARAM,
   ExecutionEnvironmentDescriptor,
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
@@ -748,11 +749,16 @@ export const EnvironmentOrchestrationShellSnapshotQuery = Schema.Struct({
   resumeFrom: Schema.optionalKey(Schema.String),
 });
 
+export const EnvironmentOrchestrationThreadSnapshotQuery = Schema.Struct({
+  [CLIENT_CAPABILITIES_QUERY_PARAM]: Schema.optionalKey(Schema.String),
+});
+
 export const EnvironmentOrchestrationThreadBoundedSnapshotQuery = Schema.Struct({
   deferWork: Schema.optionalKey(Schema.String),
   compactTurnItems: Schema.optionalKey(Schema.String),
   dedupeBodies: Schema.optionalKey(Schema.String),
   compactIds: Schema.optionalKey(Schema.String),
+  [CLIENT_CAPABILITIES_QUERY_PARAM]: Schema.optionalKey(Schema.String),
 });
 
 export const EnvironmentOrchestrationThreadHistoryQuery = Schema.Struct({
@@ -783,6 +789,7 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
     HttpApiEndpoint.get("threadSnapshot", "/api/orchestration/threads/:threadId", {
       headers: OrchestrationProtocolHeaders,
       params: EnvironmentOrchestrationThreadSnapshotParams,
+      query: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationV2ThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),

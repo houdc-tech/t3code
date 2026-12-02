@@ -62,6 +62,7 @@ import { useNowMinuteMs } from "../lib/clock";
 import { makeQueuedMessageMetadata } from "../lib/commandMetadata";
 import {
   describeUnavailableModelSelection,
+  hasAutoRoutableProvider,
   isModelSelectionUnavailable,
 } from "../lib/modelOptions";
 
@@ -106,6 +107,7 @@ import {
   useComposerDraftSettings,
 } from "./use-composer-drafts";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   compactionBlocksSteering,
@@ -234,6 +236,7 @@ export function useThreadComposerState(input: {
     selectedThread: selectedThreadShell,
     selectedThreadCreation,
     selectedThreadDetailRef,
+    selectedThreadProject,
     selectedEnvironmentRuntime,
   } = useThreadSelection();
   const resolve = useMessages();
@@ -793,7 +796,19 @@ export function useThreadComposerState(input: {
       return null;
     }
 
-    if (modelUnavailable) {
+    const effectiveCwd = thread.worktreePath ?? selectedThreadProject?.workspaceRoot ?? null;
+    if (
+      modelUnavailable &&
+      !(
+        beforeDispatch === undefined &&
+        activeRunId === null &&
+        hasAutoRoutableProvider(serverConfig, thread.projectId, executionMode, {
+          runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
+          cwd: effectiveCwd,
+          baselineSelection: modelSelection,
+        })
+      )
+    ) {
       alertModelUnavailable();
       return null;
     }
@@ -901,6 +916,13 @@ export function useThreadComposerState(input: {
       appAtomRegistry.get(fullHistoryThreadKeysAtom)[threadKey] !== true &&
       resumeCompactionTokens(modelSelection, text, metadata.createdAt) !== null;
     const messageId = MessageId.make(metadata.messageId);
+    const executionModeDefault =
+      executionMode === undefined || executionMode === "inherit"
+        ? undefined
+        : serverConfig
+          ? (autoRoutingSettingsForProject(serverConfig.settings, thread.projectId)
+              ?.defaultExecutionMode ?? draft.executionModeDefault)
+          : draft.executionModeDefault;
     onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const enqueuePromise = enqueueThreadOutboxMessage({
@@ -913,6 +935,7 @@ export function useThreadComposerState(input: {
       context: draft.context,
       modelSelection,
       ...(executionMode === undefined ? {} : { executionMode }),
+      ...(executionModeDefault === undefined ? {} : { executionModeDefault }),
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(compactBeforeSend

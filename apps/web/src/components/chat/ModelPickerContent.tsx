@@ -2,6 +2,7 @@ import { T, useGT, useLocale, useMessages } from "gt-react";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  type ExecutionMode,
   type ProviderInstanceId,
   type EnvironmentId,
   type ProviderDriverKind,
@@ -27,15 +28,25 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { ChevronRightIcon } from "lucide-react";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  RotateCcwIcon,
+  ShieldCheckIcon,
+  WorkflowIcon,
+} from "lucide-react";
 import { ModelListRow } from "./ModelListRow";
 import { ModelPickerSidebar } from "./ModelPickerSidebar";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
+  MODEL_PICKER_EXECUTION_MODE_AUTO_KEY,
+  MODEL_PICKER_EXECUTION_MODE_MULTI_KEY,
+  MODEL_PICKER_EXECUTION_MODE_RESET_KEY,
   modelPickerLegacySectionKey,
   modelPickerModelKey,
   modelPickerSubProviderSectionKey,
+  parseModelPickerExecutionModeKey,
   parseModelPickerLegacySectionKey,
   parseModelPickerModelKey,
 } from "./modelPickerKeys";
@@ -370,6 +381,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   onFocusEffort?: () => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
+  executionRouting?:
+    | {
+        readonly mode: ExecutionMode;
+        readonly defaultMode: ExecutionMode;
+        readonly supportsMultiAgent: boolean;
+        readonly onChange: (mode: ExecutionMode) => void;
+        readonly onResetToDefault: () => void;
+      }
+    | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -405,6 +425,18 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const activeModelKey = activeModelSlug
     ? modelPickerModelKey(props.activeInstanceId, activeModelSlug)
     : null;
+  const activeExecutionMode =
+    props.selectedModels === undefined &&
+    props.executionRouting !== undefined &&
+    props.executionRouting.mode !== "manual"
+      ? props.executionRouting.mode
+      : null;
+  const activeExecutionModeKey =
+    activeExecutionMode === "multi-agent"
+      ? MODEL_PICKER_EXECUTION_MODE_MULTI_KEY
+      : activeExecutionMode === "auto"
+        ? MODEL_PICKER_EXECUTION_MODE_AUTO_KEY
+        : null;
   const selectedModelKeys = props.selectedModels?.map((selection) => {
     const entry = instanceEntries.find((entry) => entry.instanceId === selection.instanceId);
     const model = resolveModelPickerSelectedModel({
@@ -415,7 +447,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     return modelPickerModelKey(selection.instanceId, model?.slug ?? selection.model);
   });
   const selectedModelKeySet = new Set(
-    selectedModelKeys ?? (activeModelKey ? [activeModelKey] : []),
+    selectedModelKeys ??
+      (activeExecutionModeKey ? [activeExecutionModeKey] : activeModelKey ? [activeModelKey] : []),
   );
   const activeInstanceHasSelectableUnavailableModel =
     activeEntry !== undefined &&
@@ -641,6 +674,63 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   );
   const isLocked = lockedProvider !== null;
   const isSearching = searchQuery.trim().length > 0;
+  const defaultModeHint =
+    props.executionRouting?.defaultMode === "multi-agent"
+      ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+      : props.executionRouting?.defaultMode === "auto"
+        ? gt("Auto", { $context: "automatic model selection" })
+        : gt("Manual", { $context: "manual model selection" });
+  const allExecutionModeItems = props.executionRouting
+    ? [
+        {
+          key: MODEL_PICKER_EXECUTION_MODE_AUTO_KEY,
+          mode: "auto" as const,
+          label: gt("Auto", { $context: "automatic model selection" }),
+          hint: gt("Smart model"),
+          keywords: ["auto", "automatic", "routing", "smart"],
+        },
+        ...(props.executionRouting.supportsMultiAgent
+          ? [
+              {
+                key: MODEL_PICKER_EXECUTION_MODE_MULTI_KEY,
+                mode: "multi-agent" as const,
+                label: gt("Multi-Agent", { $context: "coordinated execution mode" }),
+                hint: gt("Lead & delegate"),
+                keywords: [
+                  "multi",
+                  "multi-agent",
+                  "orchestrator",
+                  "orchestration",
+                  "agents",
+                  "delegate",
+                ],
+              },
+            ]
+          : []),
+        ...(props.executionRouting.mode !== props.executionRouting.defaultMode
+          ? [
+              {
+                key: MODEL_PICKER_EXECUTION_MODE_RESET_KEY,
+                mode: "default" as const,
+                label: gt("Use project default"),
+                hint: defaultModeHint,
+                keywords: ["default", "reset", "project", "manual", "auto", "multi-agent"],
+              },
+            ]
+          : []),
+      ]
+    : [];
+  const executionModeItems = (() => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return allExecutionModeItems;
+    return allExecutionModeItems.filter(
+      (item) =>
+        item.label.toLowerCase().includes(query) ||
+        item.hint.toLowerCase().includes(query) ||
+        item.keywords.some((keyword) => keyword.includes(query)),
+    );
+  })();
+  const executionModeByKey = new Map(executionModeItems.map((item) => [item.key, item] as const));
   // Fit the tallest tab so switching tabs never resizes the popup and moves the rail under the cursor.
   const tallestTabUnits = (() => {
     const unitsByTab = new Map<ProviderInstanceId | "favorites", number>();
@@ -666,7 +756,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     for (const [instanceId, subProviders] of subProvidersByInstance) {
       for (const _subProvider of subProviders) addRow(instanceId);
     }
-    return Math.max(0, ...unitsByTab.values());
+    const extraRoutingUnits =
+      allExecutionModeItems.length > 0
+        ? allExecutionModeItems.length * (ROW_UNITS + ROW_SEPARATOR_UNITS) + 1.5
+        : 0;
+    return Math.max(0, ...unitsByTab.values()) + extraRoutingUnits;
   })();
   const lockedDisabledInstanceIds = (() => {
     if (!isLocked) {
@@ -847,6 +941,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     .slice(0, MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.length)
     .map((model) => modelPickerModelKey(model.instanceId, model.slug));
   const allItemKeys = ((): string[] => [
+    ...allExecutionModeItems.map((item) => item.key),
     ...flatModels.map((model) => modelPickerModelKey(model.instanceId, model.slug)),
     ...new Set(
       flatModels
@@ -859,7 +954,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       ),
     ),
   ])();
-  const filteredItemKeys = ((): string[] => {
+  const concreteFilteredItemKeys = ((): string[] => {
     const keyOf = (model: ModelPickerItem) => modelPickerModelKey(model.instanceId, model.slug);
     if (subProviderSections) {
       return [
@@ -874,6 +969,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     // The toggle trails the list, so expanding it reveals older models above it.
     return legacySection ? [...modelKeys, legacySection.key] : modelKeys;
   })();
+  const filteredItemKeys = [
+    ...executionModeItems.map((item) => item.key),
+    ...concreteFilteredItemKeys,
+  ];
+  const lastExecutionModeKey = executionModeItems.at(-1)?.key ?? null;
+  const hasModelsAfterExecutionModes = concreteFilteredItemKeys.length > 0;
   const filteredModelByKey = ((): ReadonlyMap<string, ModelPickerItem> =>
     new Map(
       visibleModels.map(
@@ -896,6 +997,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     favoritesSet,
     modelJumpLabelByKey,
     activeModelKey,
+    activeExecutionModeKey,
+    hasModelsAfterExecutionModes,
     selectedModelKeySet,
   };
 
@@ -1007,7 +1110,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           open
           virtualized
           multiple={onToggleModel !== undefined}
-          value={onToggleModel ? [...selectedModelKeySet] : activeModelKey}
+          value={
+            onToggleModel ? [...selectedModelKeySet] : (activeExecutionModeKey ?? activeModelKey)
+          }
           onItemHighlighted={(modelKey, eventDetails) => {
             highlightedModelKeyRef.current = typeof modelKey === "string" ? modelKey : null;
             if (eventDetails.reason === "keyboard" && eventDetails.index >= 0) {
@@ -1023,6 +1128,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 [...selectedModelKeySet].find((key) => !value.includes(key)))
               : value;
             if (typeof modelKey !== "string") {
+              return;
+            }
+            if (modelKey === MODEL_PICKER_EXECUTION_MODE_RESET_KEY && props.executionRouting) {
+              props.executionRouting.onResetToDefault();
+              onRequestClose?.();
+              return;
+            }
+            const executionMode = parseModelPickerExecutionModeKey(modelKey);
+            if (executionMode !== null && props.executionRouting) {
+              props.executionRouting.onChange(executionMode);
+              onRequestClose?.();
               return;
             }
             const legacyInstanceId = parseModelPickerLegacySectionKey(modelKey);
@@ -1119,6 +1235,22 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   (e as typeof e & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
                   e.preventDefault();
                   e.stopPropagation();
+                  if (
+                    highlightedModelKeyRef.current === MODEL_PICKER_EXECUTION_MODE_RESET_KEY &&
+                    props.executionRouting
+                  ) {
+                    props.executionRouting.onResetToDefault();
+                    onRequestClose?.();
+                    return;
+                  }
+                  const executionMode = parseModelPickerExecutionModeKey(
+                    highlightedModelKeyRef.current,
+                  );
+                  if (executionMode !== null && props.executionRouting) {
+                    props.executionRouting.onChange(executionMode);
+                    onRequestClose?.();
+                    return;
+                  }
                   const legacyInstanceId = parseModelPickerLegacySectionKey(
                     highlightedModelKeyRef.current,
                   );
@@ -1147,6 +1279,51 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               itemKeys={filteredItemKeys}
               extraData={modelListExtraData}
               renderItem={({ item: modelKey, index }) => {
+                const modeItem = executionModeByKey.get(modelKey);
+                if (modeItem) {
+                  const selected = activeExecutionMode === modeItem.mode;
+                  const row = (
+                    <ComboboxItem
+                      hideIndicator
+                      selectedFill={false}
+                      index={index}
+                      value={modeItem.key}
+                      className="group relative w-full !min-w-0 max-w-full cursor-pointer"
+                    >
+                      {modeItem.mode === "default" ? (
+                        <RotateCcwIcon
+                          className="size-4 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      ) : modeItem.mode === "multi-agent" ? (
+                        <WorkflowIcon
+                          className="size-4 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ShieldCheckIcon
+                          className="size-4 shrink-0 text-muted-foreground"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                        <span className="min-w-0 truncate text-sm font-normal leading-snug">
+                          {modeItem.label}
+                        </span>
+                        {selected ? (
+                          <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                        ) : null}
+                        <span className="min-w-0 shrink truncate text-xs text-muted-foreground/70">
+                          {modeItem.hint}
+                        </span>
+                      </div>
+                    </ComboboxItem>
+                  );
+                  if (modeItem.key === lastExecutionModeKey && hasModelsAfterExecutionModes) {
+                    return <div className="mb-1 border-b border-border/70 pb-1">{row}</div>;
+                  }
+                  return row;
+                }
                 if (legacySection?.key === modelKey) {
                   return (
                     <ComboboxItem
@@ -1228,7 +1405,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     isSelected={
                       selectedModelKeys !== undefined
                         ? selectedModelKeySet.has(modelKey)
-                        : modelKey === activeModelKey
+                        : activeExecutionModeKey === null && modelKey === activeModelKey
                     }
                     favoriteStarOnHover={selectedInstanceId === "favorites" && !isSearching}
                     showInstanceBadge={badgedInstanceIds.has(model.instanceId)}

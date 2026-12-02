@@ -8,7 +8,13 @@ import {
   type ModelSelection,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
-import { autoTaskTypeLabel } from "@t3tools/client-runtime/autoOrchestration";
+import {
+  autoTaskTypeLabel,
+  getLeadModelIneligibilityReason,
+  getSavedLeadSelectionIneligibilityReason,
+  supportsLeadMultiAgentRouting,
+  supportsMultiAgentRouting,
+} from "@t3tools/client-runtime/autoOrchestration";
 import { createModelSelection, resolveSelectableModel } from "@t3tools/shared/model";
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
@@ -183,12 +189,27 @@ export function OrchestrationSettingsPanel() {
       ? providersByEnvironment.get(environment.environmentId)
       : undefined) ?? EMPTY_SERVER_PROVIDERS;
   const configurations = connectedEnvironments.map((entry) => entry.serverConfig);
+  const configByEnvironmentId = new Map(
+    connectedEnvironments.map((entry) => [entry.environmentId, entry.serverConfig] as const),
+  );
   const supported =
     targets.length > 0 &&
     configurations.every((config) => config?.environment.capabilities.autoRouting === true);
   const supportsMultiAgent =
     supported &&
-    configurations.every((config) => config?.environment.capabilities.multiAgentRouting === true);
+    targets.every((entry) =>
+      supportsMultiAgentRouting(
+        configByEnvironmentId.get(entry.environmentId)?.environment.capabilities,
+        entry.project,
+      ),
+    );
+  const supportsLeadMultiAgent =
+    supported &&
+    targets.every((entry) =>
+      supportsLeadMultiAgentRouting(
+        configByEnvironmentId.get(entry.environmentId)?.environment.capabilities,
+      ),
+    );
 
   const policy = settings.autoOrchestration;
 
@@ -230,7 +251,9 @@ export function OrchestrationSettingsPanel() {
     settings,
     providers: serverProviders.filter((provider) => provider.supportsTextGeneration !== false),
     projectId: target?.projectId ?? null,
-    selections: [policy.routerModelSelection, policy.plannerModelSelection],
+    selections: supportsLeadMultiAgent
+      ? [policy.routerModelSelection]
+      : [policy.routerModelSelection, policy.plannerModelSelection],
   });
   const textGenOptionsByInstance = getTextGenerationModelOptionsByInstance(
     settings,
@@ -247,6 +270,60 @@ export function OrchestrationSettingsPanel() {
       (entry) => [entry.instanceId, getAppModelOptionsForInstance(settings, entry)] as const,
     ),
   );
+  const plannerEntries = supportsLeadMultiAgent ? agentEntries : textGenerationTargets.entries;
+  const plannerOptionsByInstance = supportsLeadMultiAgent
+    ? agentOptionsByInstance
+    : textGenOptionsByInstance;
+  const scopedLeadTargets = targets.map((entry) => ({
+    environmentId: entry.environmentId,
+    capabilities: configByEnvironmentId.get(entry.environmentId)?.environment.capabilities,
+    settings: entry.settings,
+  }));
+  const hasLeadMultiAgentTarget =
+    supported &&
+    scopedLeadTargets.some((entry) => supportsLeadMultiAgentRouting(entry.capabilities));
+  const leadDisabledReason = (instanceId: ProviderInstanceId, model?: string): string | null => {
+    if (!hasLeadMultiAgentTarget) return null;
+    const reason = getLeadModelIneligibilityReason({
+      targets: scopedLeadTargets,
+      providersByEnvironment,
+      instanceId,
+      model,
+      referenceTextGenerators: settings.textGenerators,
+    });
+    if (reason === "unsupported_mcp") {
+      return gt(
+        "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
+      );
+    }
+    if (reason === "unavailable") {
+      return gt(
+        "Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.",
+      );
+    }
+    return null;
+  };
+  const savedLeadIneligibilityReason = hasLeadMultiAgentTarget
+    ? getSavedLeadSelectionIneligibilityReason({
+        targets: scopedLeadTargets,
+        providersByEnvironment,
+      })
+    : null;
+  const savedLeadWarning =
+    savedLeadIneligibilityReason === "unsupported_mcp"
+      ? gt(
+          "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
+        )
+      : savedLeadIneligibilityReason === "unavailable"
+        ? gt(
+            "Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.",
+          )
+        : null;
+  const leadEligibleEntries = plannerEntries.filter((entry) =>
+    entry.models.length > 0
+      ? entry.models.some((model) => leadDisabledReason(entry.instanceId, model.slug) === null)
+      : leadDisabledReason(entry.instanceId) === null,
+  );
 
   const routerFallback = resolvePickerFallback(
     policy.routerModelSelection,
@@ -254,7 +331,11 @@ export function OrchestrationSettingsPanel() {
   );
   const plannerFallback = resolvePickerFallback(
     policy.plannerModelSelection,
-    textGenerationTargets.entries,
+    hasLeadMultiAgentTarget &&
+      policy.plannerModelSelection === undefined &&
+      leadEligibleEntries.length > 0
+      ? leadEligibleEntries
+      : plannerEntries,
   );
   const globalCandidate = pendingGlobalFallback ?? resolvePickerFallback(undefined, agentEntries);
   const currentTaskPreference = policy.taskPreferences[selectedTaskType] ?? {
@@ -358,7 +439,7 @@ export function OrchestrationSettingsPanel() {
               settingKeys={["autoOrchestration"]}
               title={gt("Auto-escalate complex tasks to Multi-Agent")}
               description={gt(
-                "Allow Auto mode to plan parallel subtasks when Multi-Agent is available.",
+                "Allow Auto mode to escalate complex requests into Lead-Agent coordination when Multi-Agent is available.",
               )}
               managed={managed("autoEscalateToMultiAgent")}
               control={toggle(
@@ -544,8 +625,23 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Multi-Agent planner model")}
-              description={gt("Proposes structured task dependencies before workers run.")}
+              title={
+                supportsLeadMultiAgent
+                  ? gt("Multi-Agent lead model")
+                  : gt("Multi-Agent planner model")
+              }
+              description={
+                supportsLeadMultiAgent
+                  ? gt(
+                      "Leads Multi-Agent runs and coordinates subtasks across enabled providers. Leave unset to prefer Antigravity Orchestrator or the highest-priority model.",
+                    )
+                  : gt("Proposes structured task dependencies before workers run.")
+              }
+              {...(savedLeadWarning !== null
+                ? {
+                    status: <span className="text-warning-foreground">{savedLeadWarning}</span>,
+                  }
+                : {})}
               managed={managed("plannerModelSelection")}
               control={
                 plannerFallback ? (
@@ -556,20 +652,28 @@ export function OrchestrationSettingsPanel() {
                       model={plannerFallback.model}
                       lockedProvider={null}
                       disabled={fieldDisabled("plannerModelSelection")}
-                      instanceEntries={textGenerationTargets.entries}
-                      modelOptionsByInstance={textGenOptionsByInstance}
+                      instanceEntries={plannerEntries}
+                      modelOptionsByInstance={plannerOptionsByInstance}
                       triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                      {...(hasLeadMultiAgentTarget
+                        ? { getModelDisabledReason: leadDisabledReason }
+                        : {})}
                       {...(policy.plannerModelSelection === undefined
-                        ? { triggerLabel: gt("Built-in plan") }
+                        ? {
+                            triggerLabel: supportsLeadMultiAgent
+                              ? gt("Automatic (prefer Orchestrator)")
+                              : gt("Built-in plan"),
+                          }
                         : {})}
                       {...(openProviderSetup ? { onOpenProviderSetup: openProviderSetup } : {})}
-                      onInstanceModelChange={(instanceId, model) =>
+                      onInstanceModelChange={(instanceId, model) => {
+                        if (leadDisabledReason(instanceId, model) !== null) return;
                         write({
                           autoOrchestration: {
                             plannerModelSelection: createModelSelection(instanceId, model),
                           },
-                        })
-                      }
+                        });
+                      }}
                     />
                     {policy.plannerModelSelection !== undefined ? (
                       <Button
@@ -577,7 +681,11 @@ export function OrchestrationSettingsPanel() {
                         size="xs"
                         variant="ghost"
                         disabled={fieldDisabled("plannerModelSelection")}
-                        aria-label={gt("Clear planner model")}
+                        aria-label={
+                          supportsLeadMultiAgent
+                            ? gt("Clear lead model")
+                            : gt("Clear planner model")
+                        }
                         onClick={() =>
                           write({ autoOrchestration: { plannerModelSelection: null } })
                         }
@@ -1250,6 +1358,9 @@ export function OrchestrationSettingsPanel() {
               serverScoped
               settingKeys={["autoOrchestration"]}
               title={gt("Task timeout (seconds)")}
+              description={gt(
+                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
+              )}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1270,6 +1381,9 @@ export function OrchestrationSettingsPanel() {
               serverScoped
               settingKeys={["autoOrchestration"]}
               title={gt("Total wall-clock timeout (seconds)")}
+              description={gt(
+                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
+              )}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField

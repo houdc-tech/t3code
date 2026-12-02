@@ -106,6 +106,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom } from "../../state/preferences";
 
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { autoRoutingSettingsForProject } from "@t3tools/shared/projectSettings";
 
 // Below this (keyboard up on iPad, phone landscape) the hero cannot fit above the composer,
 // so the project and environment pickers move into the composer controls instead.
@@ -657,6 +658,12 @@ export function NewTaskDraftScreen(props: {
         selectedEnvironmentServerConfig,
         modelSelection,
         selectedProject.id,
+        {
+          executionMode,
+          allowAutoRouting: true,
+          runtimeMode: flow.runtimeMode,
+          cwd: flow.workspaceCwd,
+        },
       )
     ) {
       const { title, detail } = describeUnavailableModelSelection(
@@ -714,12 +721,22 @@ export function NewTaskDraftScreen(props: {
     if (!message) {
       return null;
     }
+    const executionModeDefault =
+      executionMode === undefined || executionMode === "inherit"
+        ? undefined
+        : selectedEnvironmentServerConfig
+          ? (autoRoutingSettingsForProject(
+              selectedEnvironmentServerConfig.settings,
+              selectedProject.id,
+            )?.defaultExecutionMode ?? draft.executionModeDefault)
+          : draft.executionModeDefault;
     // Persist locally before clearing or leaving the draft; server setup runs on the thread.
     flow.setSubmitting(true);
     const queued = await settlePromise(() =>
       enqueueThreadOutboxMessage({
         ...message,
         ...(executionMode === undefined ? {} : { executionMode }),
+        ...(executionModeDefault === undefined ? {} : { executionModeDefault }),
       }),
     );
     flow.setSubmitting(false);

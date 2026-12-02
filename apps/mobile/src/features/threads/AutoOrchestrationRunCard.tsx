@@ -237,6 +237,7 @@ export function AutoOrchestrationRunCard(props: {
 
   const routing = latestAutoRun?.autoRouting;
   const isMultiAgent = routing?.mode === "multi-agent";
+  const hasLegacyTaskGraph = isMultiAgent && routing?.strategy !== "lead";
   const isRunActive = latestAutoRun !== null && isRunActiveStatus(latestAutoRun.status);
   const auditChain =
     latestAutoRun !== null
@@ -247,7 +248,7 @@ export function AutoOrchestrationRunCard(props: {
 
   const graphExpanded =
     latestAutoRun !== null &&
-    isMultiAgent &&
+    hasLegacyTaskGraph &&
     (graphToggle?.runId === latestAutoRun.id ? graphToggle.open : isRunActive);
   const auditExpanded =
     latestAutoRun !== null &&
@@ -333,7 +334,7 @@ export function AutoOrchestrationRunCard(props: {
           </Text>
 
           <View className="flex-row flex-wrap items-center gap-3 pt-0.5">
-            {isMultiAgent ? (
+            {hasLegacyTaskGraph ? (
               <Pressable
                 accessibilityRole="button"
                 onPress={() => setGraphToggle({ runId: latestAutoRun.id, open: !graphExpanded })}
@@ -369,7 +370,7 @@ export function AutoOrchestrationRunCard(props: {
             </View>
           ) : null}
 
-          {isMultiAgent && graphExpanded ? (
+          {hasLegacyTaskGraph && graphExpanded ? (
             <AutoGraphPanel
               environmentId={props.environmentId}
               threadId={props.threadId}

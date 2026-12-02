@@ -13,7 +13,7 @@ export const generateAutoText = Effect.fn("AutoOrchestration.generateText")(func
   readonly modelSelection: ModelSelection;
   readonly prompt: string;
   readonly outputSchema: S;
-  readonly timeout: "5 seconds" | "30 seconds";
+  readonly timeout: "5 seconds" | "20 seconds" | "30 seconds";
   readonly cwd?: string | null | undefined;
   readonly projectId?: ProjectId | null | undefined;
 }) {

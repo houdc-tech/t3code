@@ -2,8 +2,14 @@ import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
+import { useNavigate } from "@tanstack/react-router";
 import { useGT, useMessages } from "gt-react";
-import { CircleAlertIcon } from "lucide-react";
+import {
+  CircleAlertIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+  WorkflowIcon,
+} from "lucide-react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
 import {
@@ -40,7 +46,55 @@ import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
 // Model and effort share one trigger; it stays filled while its popup is open.
 const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-foreground";
 
-import { nextExecutionMode } from "@t3tools/shared/projectSettings";
+function ComposerExecutionRoutingColumn(props: {
+  readonly mode: "auto" | "multi-agent";
+  readonly onOpenSettings: () => void;
+}) {
+  const gt = useGT();
+  const isMulti = props.mode === "multi-agent";
+  return (
+    <div className="flex h-full flex-col justify-between gap-2 p-2">
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-1.5 px-1 pt-0.5 font-medium text-muted-foreground text-xs">
+          {isMulti ? (
+            <WorkflowIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden="true" />
+          )}
+          <span>
+            {isMulti
+              ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+              : gt("Auto", { $context: "automatic model selection" })}
+          </span>
+        </div>
+        <p className="px-1 text-xs leading-relaxed text-muted-foreground">
+          {isMulti
+            ? gt(
+                "Starts your configured lead model to inspect the workspace and delegate parallel subtasks or independent reviews across providers.",
+              )
+            : gt(
+                "Selects an enabled model automatically based on task type and quota, with fallback if startup or transport fails.",
+              )}
+        </p>
+      </div>
+      <div className="border-t border-border/60 pt-1.5">
+        <button
+          type="button"
+          data-effort-row
+          tabIndex={0}
+          className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-sm px-2 text-left text-xs text-foreground outline-none hover:bg-foreground/[0.09] focus-visible:bg-foreground/[0.09]"
+          onClick={props.onOpenSettings}
+        >
+          <SlidersHorizontalIcon
+            className="size-3.5 shrink-0 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <span className="truncate">{gt("Orchestration settings")}</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export function ComposerControlsBar(props: {
   executionRouting?: ChatComposerProps["executionRouting"];
@@ -151,6 +205,13 @@ export function ComposerControlsBar(props: {
   const controlSize = composerControlsCollapsed ? "xs" : "sm";
   const gt = useGT();
   const m = useMessages();
+  const navigate = useNavigate();
+  const activeExecutionMode =
+    props.executionRouting &&
+    multipleModelSelections === null &&
+    props.executionRouting.mode !== "manual"
+      ? props.executionRouting.mode
+      : null;
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
   const traitsInput = resolveComposerTraitsInput({
@@ -190,6 +251,7 @@ export function ComposerControlsBar(props: {
   const composerModelPicker = (
     <ComposerModelPicker
       environmentId={environmentId}
+      executionRouting={props.executionRouting}
       workspaceCwd={props.workspaceCwd}
       compact={false}
       isComposerOwned
@@ -222,15 +284,27 @@ export function ComposerControlsBar(props: {
         MODEL_TRIGGER_STATES,
         composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
       )}
-      triggerSuffix={effort.suffix}
-      triggerDetail={effort.detail}
+      triggerSuffix={activeExecutionMode === null ? effort.suffix : undefined}
+      triggerDetail={activeExecutionMode === null ? effort.detail : null}
       triggerShortcuts={
         pickerOwnsModeShortcut ? "composer.effort composer.mode" : "composer.effort"
       }
-      effortColumn={<ComposerEffortColumn traits={traitsInput} />}
+      effortColumn={
+        activeExecutionMode !== null ? (
+          <ComposerExecutionRoutingColumn
+            mode={activeExecutionMode}
+            onOpenSettings={() => {
+              onModelPickerOpenChange(false);
+              void navigate({ to: "/settings/orchestration" });
+            }}
+          />
+        ) : (
+          <ComposerEffortColumn traits={traitsInput} />
+        )
+      }
       footer={
         <ComposerPickerFooter
-          traits={traitsInput}
+          traits={activeExecutionMode === null ? traitsInput : null}
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           onRuntimeModeChange={handleRuntimeModeChange}
@@ -269,37 +343,6 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
-      {props.executionRouting && multipleModelSelections === null ? (
-        <ComposerControl
-          type="button"
-          aria-pressed={
-            props.executionRouting.supportsMultiAgent
-              ? undefined
-              : props.executionRouting.mode === "auto"
-          }
-          aria-label={
-            props.executionRouting.supportsMultiAgent
-              ? gt("Execution mode")
-              : gt("Automatic model selection")
-          }
-          disabled={isSendBusy}
-          onClick={() =>
-            props.executionRouting?.onChange(
-              nextExecutionMode(
-                props.executionRouting.mode,
-                props.executionRouting.supportsMultiAgent,
-              ),
-            )
-          }
-          className="shrink-0"
-        >
-          {props.executionRouting.mode === "multi-agent"
-            ? gt("Multi-Agent", { $context: "coordinated execution mode" })
-            : props.executionRouting.mode === "auto"
-              ? gt("Auto", { $context: "automatic model selection" })
-              : gt("Manual", { $context: "manual model selection" })}
-        </ComposerControl>
-      ) : null}
 
       <>
         {restingBlockDefs.map((def, index) => {

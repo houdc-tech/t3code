@@ -1,4 +1,9 @@
-import type { ModelSelection, ProviderInstanceId, RuntimeMode } from "@t3tools/contracts";
+import type {
+  ExecutionMode,
+  ModelSelection,
+  ProviderInstanceId,
+  RuntimeMode,
+} from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { T, useGT, useMessages } from "gt-react";
 import { type ComponentProps, memo, use, useId, useRef, useState } from "react";
@@ -281,10 +286,11 @@ export function ComposerModelPicker({
   onMultipleModelSelectionsChange,
   selectedModelSelection,
   onProviderModelSelect,
+  executionRouting,
   ...pickerProps
 }: Omit<
   ComponentProps<typeof ProviderModelPicker>,
-  "selectedModels" | "onToggleModel" | "onInstanceModelChange"
+  "selectedModels" | "onToggleModel" | "onInstanceModelChange" | "executionRouting"
 > & {
   readonly multipleModelsEnabled: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
@@ -297,9 +303,24 @@ export function ComposerModelPicker({
     model: string,
     options?: { focusComposer?: boolean },
   ) => void;
+  readonly executionRouting?:
+    | {
+        readonly mode: ExecutionMode;
+        readonly defaultMode: ExecutionMode;
+        readonly supportsMultiAgent: boolean;
+        readonly onChange: (mode: ExecutionMode) => void;
+        readonly onResetToDefault: () => void;
+      }
+    | undefined;
 }) {
   const { instanceEntries, modelOptionsByInstance } = pickerProps;
+  const resetAutoToManual = () => {
+    if (executionRouting && executionRouting.mode !== "manual") {
+      executionRouting.onChange("manual");
+    }
+  };
   const toggleModel = (instanceId: ProviderInstanceId, model: string) => {
+    resetAutoToManual();
     const current = multipleModelSelections ?? [selectedModelSelection];
     const matchesModel = (selection: ModelSelection) => {
       if (selection.instanceId !== instanceId) return false;
@@ -328,6 +349,27 @@ export function ComposerModelPicker({
   return (
     <ProviderModelPicker
       {...pickerProps}
+      {...(executionRouting
+        ? {
+            executionRouting: {
+              mode: executionRouting.mode,
+              defaultMode: executionRouting.defaultMode,
+              supportsMultiAgent: executionRouting.supportsMultiAgent,
+              onChange: (mode) => {
+                if (mode !== "manual") {
+                  onMultipleModelSelectionsChange(null);
+                }
+                executionRouting.onChange(mode);
+              },
+              onResetToDefault: () => {
+                if (executionRouting.defaultMode !== "manual") {
+                  onMultipleModelSelectionsChange(null);
+                }
+                executionRouting.onResetToDefault();
+              },
+            },
+          }
+        : {})}
       {...(multipleModelsEnabled
         ? {
             ...(multipleModelSelections !== null
@@ -337,6 +379,7 @@ export function ComposerModelPicker({
           }
         : {})}
       onInstanceModelChange={(instanceId, model) => {
+        resetAutoToManual();
         onMultipleModelSelectionsChange(null);
         onProviderModelSelect(instanceId, model);
       }}

@@ -396,14 +396,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
 
       const withoutStore = yield* readDescriptor();
       expect(withoutStore.capabilities.multiAgentRouting).toBe(false);
+      expect(withoutStore.capabilities.leadMultiAgentRouting).toBe(true);
 
       const memoryStore = yield* readDescriptor(AutoOrchestrationStore.layerDatabase(":memory:"));
       expect(memoryStore.capabilities.multiAgentRouting).toBe(false);
+      expect(memoryStore.capabilities.leadMultiAgentRouting).toBe(true);
 
       const durableStore = yield* readDescriptor(
         AutoOrchestrationStore.layerDatabase(path.join(baseDir, "auto.sqlite")),
       );
       expect(durableStore.capabilities.multiAgentRouting).toBe(true);
+      expect(durableStore.capabilities.leadMultiAgentRouting).toBe(true);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

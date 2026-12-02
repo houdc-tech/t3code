@@ -177,6 +177,7 @@ export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
     commandId: CommandId,
     projectId: ProjectId,
     threadId: Schema.optional(ThreadId),
+    initialMessageNotAccepted: Schema.optional(Schema.Boolean),
     cause: Schema.Defect(),
   },
 ) {
@@ -324,13 +325,19 @@ const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
 
   const mapError =
-    (input: PreparationInput, operation: ThreadLaunchError["operation"], threadId?: ThreadId) =>
+    (
+      input: PreparationInput,
+      operation: ThreadLaunchError["operation"],
+      threadId?: ThreadId,
+      initialMessageNotAccepted?: boolean,
+    ) =>
     (cause: unknown) =>
       new ThreadLaunchError({
         operation,
         commandId: input.commandId,
         projectId: input.projectId,
         ...(threadId === undefined ? {} : { threadId }),
+        ...(initialMessageNotAccepted === undefined ? {} : { initialMessageNotAccepted }),
         cause,
       });
 
@@ -412,10 +419,16 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const readReceipt = (input: ThreadLaunchInput, commandId: CommandId) =>
+  const readReceipt = (
+    input: ThreadLaunchInput,
+    commandId: CommandId,
+    initialMessageNotAccepted = true,
+  ) =>
     receipts
       .getByCommandId(commandId)
-      .pipe(Effect.mapError(mapError(input, "read-receipt", input.threadId)));
+      .pipe(
+        Effect.mapError(mapError(input, "read-receipt", input.threadId, initialMessageNotAccepted)),
+      );
 
   const validateReusableThread = Effect.fn("ThreadLaunchService.validateReusableThread")(function* (
     input: ThreadLaunchInput,
@@ -423,20 +436,21 @@ const make = Effect.gen(function* () {
   ) {
     const projection = yield* threads
       .getThreadRecords(threadId, ["runs"])
-      .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+      .pipe(Effect.mapError(mapError(input, "update-thread", threadId, true)));
     if (
       projection.thread.projectId !== input.projectId ||
       projection.thread.archivedAt !== null ||
       projection.thread.deletedAt !== null ||
       (yield* threads
         .getMessageCount(threadId)
-        .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))) > 0 ||
+        .pipe(Effect.mapError(mapError(input, "update-thread", threadId, true)))) > 0 ||
       projection.runs.length > 0
     ) {
       return yield* mapError(
         input,
         "update-thread",
         threadId,
+        true,
       )("Only an empty active thread in the target project can change workspace during launch.");
     }
   });
@@ -1488,12 +1502,15 @@ const make = Effect.gen(function* () {
       yield* ProjectCloneTracker.rejectCommandsDuringClone(cloneTracker, {
         type: "thread.create",
         projectId: input.projectId,
-      }).pipe(Effect.mapError(mapError(input, "resolve-project")));
+      }).pipe(Effect.mapError(mapError(input, "resolve-project", undefined, true)));
       const project = yield* projects.getById(input.projectId).pipe(
-        Effect.mapError(mapError(input, "resolve-project")),
+        Effect.mapError(mapError(input, "resolve-project", undefined, true)),
         Effect.flatMap(
           Option.match({
-            onNone: () => Effect.fail(mapError(input, "resolve-project")("Project not found.")),
+            onNone: () =>
+              Effect.fail(
+                mapError(input, "resolve-project", undefined, true)("Project not found."),
+              ),
             onSome: Effect.succeed,
           }),
         ),
@@ -1502,10 +1519,12 @@ const make = Effect.gen(function* () {
         return yield* mapError(
           input,
           "update-thread",
+          undefined,
+          true,
         )("Reusing an existing thread requires a thread id.");
       }
 
-      const launchReceipt = yield* readReceipt(input, input.commandId);
+      const launchReceipt = yield* readReceipt(input, input.commandId, true);
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
@@ -1525,20 +1544,26 @@ const make = Effect.gen(function* () {
           reusableLaunchReceipt?.threadId ??
           (yield* ids.allocate
             .thread({ projectId: input.projectId })
-            .pipe(Effect.mapError(mapError(input, "create-thread"))));
+            .pipe(Effect.mapError(mapError(input, "create-thread", undefined, true))));
 
         if (reusableLaunchReceipt !== undefined) {
           const shell = yield* threads
             .getThreadShell(candidateThreadId)
-            .pipe(Effect.mapError(mapError(input, "create-thread", candidateThreadId)));
+            .pipe(Effect.mapError(mapError(input, "create-thread", candidateThreadId, true)));
           if (shell === null) {
-            return yield* mapError(input, "create-thread", candidateThreadId)("Thread not found.");
+            return yield* mapError(
+              input,
+              "create-thread",
+              candidateThreadId,
+              true,
+            )("Thread not found.");
           }
           if (shell.projectId !== input.projectId) {
             return yield* mapError(
               input,
               "resolve-project",
               candidateThreadId,
+              true,
             )("Project identity changed.");
           }
         }
@@ -1556,7 +1581,9 @@ const make = Effect.gen(function* () {
                     threadId: candidateThreadId,
                     text: input.initialMessage?.text ?? input.title,
                   })
-                  .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
+                  .pipe(
+                    Effect.mapError(mapError(input, "provision-worktree", candidateThreadId, true)),
+                  ),
                 {
                   onNone: () => input.workspaceStrategy,
                   onSome: (worktreePath) => ({ type: "existing_worktree", worktreePath }),
@@ -1576,7 +1603,9 @@ const make = Effect.gen(function* () {
                   input.initialMessage.messageId ??
                   (yield* ids.allocate
                     .message({ threadId: candidateThreadId, ordinal: 1 })
-                    .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
+                    .pipe(
+                      Effect.mapError(mapError(input, "dispatch-message", candidateThreadId, true)),
+                    )),
                 text: input.initialMessage.text,
                 ...(input.initialMessage.scheduledTaskId === undefined
                   ? {}
@@ -1628,23 +1657,43 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { initialMessage: { ...initialMessage, workspaceStrategy } }),
               });
+        let initialMessageMayBeCommitted = false;
         const claimed = yield* claimDispatch.pipe(
           Effect.mapError(
             mapError(
               input,
               input.reuseExistingThread === true ? "update-thread" : "create-thread",
               candidateThreadId,
+              input.reuseExistingThread === true || initialMessage === undefined ? true : undefined,
             ),
           ),
         );
+        if (
+          initialMessage !== undefined &&
+          claimed.storedEvents.some(
+            (stored) =>
+              stored.event.type === "run.created" || stored.event.type === "message.updated",
+          )
+        ) {
+          initialMessageMayBeCommitted = true;
+        }
         const threadId =
           claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
             .threadId ?? candidateThreadId;
         const committedThread = yield* threads
           .getThreadShell(threadId)
-          .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
+          .pipe(
+            Effect.mapError(
+              mapError(input, "resolve-project", threadId, !initialMessageMayBeCommitted),
+            ),
+          );
         if (committedThread?.projectId !== input.projectId) {
-          return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
+          return yield* mapError(
+            input,
+            "resolve-project",
+            threadId,
+            !initialMessageMayBeCommitted,
+          )("Project identity changed.");
         }
         let runId: RunId | null = null;
         let messageSequence: number | undefined;
@@ -1655,7 +1704,11 @@ const make = Effect.gen(function* () {
           let accepted = claimed;
           if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
-            const messageReceipt = yield* readReceipt(input, messageCommandId);
+            const messageReceipt = yield* readReceipt(
+              input,
+              messageCommandId,
+              !initialMessageMayBeCommitted,
+            );
             messageWasAlreadyAccepted = Option.isSome(messageReceipt);
             accepted = yield* threads
               .dispatch({
@@ -1682,6 +1735,7 @@ const make = Effect.gen(function* () {
                 Effect.mapError(mapError(input, "dispatch-message", threadId)),
               );
           }
+          initialMessageMayBeCommitted = true;
           // A concurrent retry can read no receipt and still replay the dispatch.
           messageWasAlreadyAccepted ||= accepted.replayed === true;
           messageSequence = accepted.sequence;
@@ -1694,6 +1748,7 @@ const make = Effect.gen(function* () {
               input,
               "dispatch-message",
               threadId,
+              !initialMessageMayBeCommitted,
             )("Initial message was accepted without a durable run.");
           }
         }
@@ -1707,7 +1762,11 @@ const make = Effect.gen(function* () {
                 ? null
                 : yield* threads
                     .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+                    .pipe(
+                      Effect.mapError(
+                        mapError(input, "update-thread", threadId, !initialMessageMayBeCommitted),
+                      ),
+                    );
             if (
               current !== null &&
               !current.runs.some((run) => run.id === runId && run.status === "preparing")
@@ -1748,7 +1807,11 @@ const make = Effect.gen(function* () {
                     .getThreadRecords(threadId, ["messages"], {
                       messageIds: [acceptedRun.userMessageId],
                     })
-                    .pipe(Effect.mapError(mapError(input, "update-thread", threadId)))).messages;
+                    .pipe(
+                      Effect.mapError(
+                        mapError(input, "update-thread", threadId, !initialMessageMayBeCommitted),
+                      ),
+                    )).messages;
             const askedBy =
               current === null || acceptedRun === undefined || acceptedMessages === null
                 ? input.createdBy === "agent"
@@ -1774,7 +1837,11 @@ const make = Effect.gen(function* () {
         }
         const projection = yield* threads
           .getThreadProjection(threadId)
-          .pipe(Effect.mapError(mapError(input, "create-thread", threadId)));
+          .pipe(
+            Effect.mapError(
+              mapError(input, "create-thread", threadId, !initialMessageMayBeCommitted),
+            ),
+          );
 
         return {
           threadId,

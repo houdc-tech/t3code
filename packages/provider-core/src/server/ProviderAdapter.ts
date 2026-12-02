@@ -184,6 +184,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     runId: RunId,
     messageId: MessageId,
     status: Schema.Literals(["pending", "completed", "cancelled"]),
+    /** Acceptance arrived before the provider emitted the reply to the steer. */
+    atPromptStart: Schema.optional(Schema.Literal(true)),
   }),
   // Start before the root terminal; clear only after the final covered projection.
   // Consumer lifetime cannot depend on a producer probe that runs ahead of its queue.
@@ -921,6 +923,11 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly checksVersionAtHandshake?: boolean;
     /** An unopened adapter can supply MCP when it opens a T3-backed session. */
     readonly provisionsMcpOnSessionOpen?: boolean;
+    /**
+     * Completes once the provider instance behind this adapter is torn down (settings change,
+     * disable, removal). Sessions it opened are dead from then on and must not be reused.
+     */
+    readonly retired?: Effect.Effect<void>;
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error

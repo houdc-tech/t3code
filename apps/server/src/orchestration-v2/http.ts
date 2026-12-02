@@ -309,9 +309,11 @@ export const layer = HttpApiBuilder.group(
               args.query.view === "conversation",
               args.query.view === "work"
                 ? "work"
-                : args.query.deferWork === "1"
-                  ? "deferred"
-                  : undefined,
+                : args.query.detach === "1"
+                  ? "detached"
+                  : args.query.deferWork === "1"
+                    ? "deferred"
+                    : undefined,
             )
             .pipe(
               Effect.map((page) =>

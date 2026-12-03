@@ -28,9 +28,9 @@ export function ComposerModelControl(props: {
   const m = useMessages();
   const executionModeLabel =
     props.executionMode === "multi-agent"
-      ? gt("Multi-Agent", { $context: "coordinated execution mode" })
+      ? gt({ context: "coordinated execution mode" })`Multi-Agent`
       : props.executionMode === "auto"
-        ? gt("Auto", { $context: "automatic model selection" })
+        ? gt({ context: "automatic model selection" })`Auto`
         : null;
   const descriptors = resolveProviderOptionDescriptors({
     capabilities: props.modelOption?.capabilities,
@@ -50,7 +50,7 @@ export function ComposerModelControl(props: {
       ).label
     : "";
   const badge = props.modelOption?.providerBadge;
-  const label = props.modelOption?.label ?? props.selection?.model ?? gt("Choose model");
+  const label = props.modelOption?.label ?? props.selection?.model ?? gt`Choose model`;
   const providerNameLabel = badge
     ? providerInstanceNameLabel({
         provider: props.modelOption?.providerDriver,
@@ -64,9 +64,9 @@ export function ComposerModelControl(props: {
     <ComposerInlineControl
       accessibilityLabel={
         executionModeLabel !== null
-          ? [gt("Model and reasoning settings"), executionModeLabel].join(", ")
+          ? [gt`Model and reasoning settings`, executionModeLabel].join(", ")
           : [
-              gt("Model and reasoning settings"),
+              gt`Model and reasoning settings`,
               label,
               badge?.showBadge ? badge.displayName : null,
               summary,

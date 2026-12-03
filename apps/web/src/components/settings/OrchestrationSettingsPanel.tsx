@@ -230,20 +230,20 @@ export function OrchestrationSettingsPanel() {
       );
     return match === undefined
       ? undefined
-      : gt("Managed by {organization}.", { organization: match.organization });
+      : gt`Managed by ${{ organization: match.organization }}.`;
   };
   const fieldDisabled = (field: string) => !canWrite || !supported || managed(field) !== undefined;
 
   const mode = uniform("defaultExecutionMode");
   const modeNames = {
-    manual: gt("Manual", { $context: "manual model selection" }),
-    auto: gt("Auto", { $context: "automatic model selection" }),
-    "multi-agent": gt("Multi-Agent", { $context: "coordinated execution mode" }),
+    manual: gt({ context: "manual model selection" })`Manual`,
+    auto: gt({ context: "automatic model selection" })`Auto`,
+    "multi-agent": gt({ context: "coordinated execution mode" })`Multi-Agent`,
   } satisfies Record<ExecutionMode, string>;
   const reviewNames = {
-    off: gt("Off", { $context: "setting disabled" }),
-    "when-writing": gt("When code changes"),
-    always: gt("Always"),
+    off: gt({ context: "setting disabled" })`Off`,
+    "when-writing": gt`When code changes`,
+    always: gt`Always`,
   } satisfies Record<AutoOrchestrationSettings["reviewPolicy"], string>;
 
   const textGenerationTargets = useTextGenerationTargets({
@@ -292,14 +292,10 @@ export function OrchestrationSettingsPanel() {
       referenceTextGenerators: settings.textGenerators,
     });
     if (reason === "unsupported_mcp") {
-      return gt(
-        "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
-      );
+      return gt`Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.`;
     }
     if (reason === "unavailable") {
-      return gt(
-        "Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.",
-      );
+      return gt`Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.`;
     }
     return null;
   };
@@ -311,13 +307,9 @@ export function OrchestrationSettingsPanel() {
     : null;
   const savedLeadWarning =
     savedLeadIneligibilityReason === "unsupported_mcp"
-      ? gt(
-          "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
-        )
+      ? gt`Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.`
       : savedLeadIneligibilityReason === "unavailable"
-        ? gt(
-            "Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.",
-          )
+        ? gt`Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.`
         : null;
   const leadEligibleEntries = plannerEntries.filter((entry) =>
     entry.models.length > 0
@@ -376,16 +368,14 @@ export function OrchestrationSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <SettingsSection id="auto-orchestration" title={gt("Routing & execution")}>
+      <SettingsSection id="auto-orchestration" title={gt`Routing & execution`}>
         <SettingsRow
           serverScoped
           settingKeys={["autoOrchestration"]}
           managedPaths={["autoOrchestration.enabled"]}
           {...setting("auto-orchestration")}
-          description={gt(
-            "Route idle prompts automatically when Auto or Multi-Agent mode is active.",
-          )}
-          control={toggle("enabled", gt("Enable Auto Orchestration"))}
+          description={gt`Route idle prompts automatically when Auto or Multi-Agent mode is active.`}
+          control={toggle("enabled", gt`Enable Auto Orchestration`)}
         />
         {supported ? (
           <>
@@ -412,11 +402,11 @@ export function OrchestrationSettingsPanel() {
                     disabled={fieldDisabled("defaultExecutionMode")}
                     size="sm"
                     className="w-full sm:w-44"
-                    aria-label={gt("Default execution mode")}
+                    aria-label={gt`Default execution mode`}
                   >
                     <SelectValue>
                       {(value: ExecutionMode | null) =>
-                        value === null ? gt("Mixed") : modeNames[value]
+                        value === null ? gt`Mixed` : modeNames[value]
                       }
                     </SelectValue>
                   </SelectTrigger>
@@ -437,29 +427,22 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Auto-escalate complex tasks to Multi-Agent")}
-              description={gt(
-                "Allow Auto mode to escalate complex requests into Lead-Agent coordination when Multi-Agent is available.",
-              )}
+              title={gt`Auto-escalate complex tasks to Multi-Agent`}
+              description={gt`Allow Auto mode to escalate complex requests into Lead-Agent coordination when Multi-Agent is available.`}
               managed={managed("autoEscalateToMultiAgent")}
               control={toggle(
                 "autoEscalateToMultiAgent",
-                gt("Auto-escalate complex tasks to Multi-Agent"),
+                gt`Auto-escalate complex tasks to Multi-Agent`,
                 !supportsMultiAgent,
               )}
             />
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Allow cross-provider delegation")}
-              description={gt(
-                "Let Auto select reviewers or subtasks on a different provider instance.",
-              )}
+              title={gt`Allow cross-provider delegation`}
+              description={gt`Let Auto select reviewers or subtasks on a different provider instance.`}
               managed={managed("allowCrossProviderDelegation")}
-              control={toggle(
-                "allowCrossProviderDelegation",
-                gt("Allow cross-provider delegation"),
-              )}
+              control={toggle("allowCrossProviderDelegation", gt`Allow cross-provider delegation`)}
             />
           </>
         ) : null}
@@ -469,30 +452,28 @@ export function OrchestrationSettingsPanel() {
         <>
           <SettingsSection
             id="orchestration-review-fallback"
-            title={gt("Fallback & independent review")}
+            title={gt`Fallback & independent review`}
           >
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Retry before a prompt is sent")}
-              description={gt("Try a fallback provider if opening the initial session fails.")}
+              title={gt`Retry before a prompt is sent`}
+              description={gt`Try a fallback provider if opening the initial session fails.`}
               managed={managed("fallbackOnStartupFailure")}
-              control={toggle("fallbackOnStartupFailure", gt("Retry before a prompt is sent"))}
+              control={toggle("fallbackOnStartupFailure", gt`Retry before a prompt is sent`)}
             />
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Retry safe runtime failures")}
-              description={gt(
-                "Automatically switch providers on rate limits or transport errors when no side effects occurred.",
-              )}
+              title={gt`Retry safe runtime failures`}
+              description={gt`Automatically switch providers on rate limits or transport errors when no side effects occurred.`}
               managed={managed("fallbackOnRuntimeFailure")}
-              control={toggle("fallbackOnRuntimeFailure", gt("Retry safe runtime failures"))}
+              control={toggle("fallbackOnRuntimeFailure", gt`Retry safe runtime failures`)}
             />
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Independent review")}
+              title={gt`Independent review`}
               managed={managed("reviewPolicy")}
               control={
                 <Select
@@ -508,11 +489,11 @@ export function OrchestrationSettingsPanel() {
                     disabled={fieldDisabled("reviewPolicy")}
                     size="sm"
                     className="w-full sm:w-44"
-                    aria-label={gt("Independent review")}
+                    aria-label={gt`Independent review`}
                   >
                     <SelectValue>
                       {(value: keyof typeof reviewNames | null) =>
-                        value === null ? gt("Mixed") : reviewNames[value]
+                        value === null ? gt`Mixed` : reviewNames[value]
                       }
                     </SelectValue>
                   </SelectTrigger>
@@ -529,8 +510,8 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Max review repair rounds")}
-              description={gt("Limit how many times workers address independent review findings.")}
+              title={gt`Max review repair rounds`}
+              description={gt`Limit how many times workers address independent review findings.`}
               managed={managed("maxReviewRounds")}
               control={
                 <Select
@@ -550,10 +531,10 @@ export function OrchestrationSettingsPanel() {
                     disabled={fieldDisabled("maxReviewRounds")}
                     size="sm"
                     className="w-full sm:w-28"
-                    aria-label={gt("Max review repair rounds")}
+                    aria-label={gt`Max review repair rounds`}
                   >
                     <SelectValue>
-                      {(value: string | null) => (value === null ? gt("Mixed") : value)}
+                      {(value: string | null) => (value === null ? gt`Mixed` : value)}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup align="end" alignItemWithTrigger={false}>
@@ -568,14 +549,12 @@ export function OrchestrationSettingsPanel() {
             />
           </SettingsSection>
 
-          <SettingsSection id="orchestration-models" title={gt("Models & fallback chain")}>
+          <SettingsSection id="orchestration-models" title={gt`Models & fallback chain`}>
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
               {...setting("orchestration-models")}
-              description={gt(
-                "Used only for ambiguous requests when classifying task type and complexity.",
-              )}
+              description={gt`Used only for ambiguous requests when classifying task type and complexity.`}
               managed={managed("routerModelSelection")}
               control={
                 routerFallback ? (
@@ -590,7 +569,7 @@ export function OrchestrationSettingsPanel() {
                       modelOptionsByInstance={textGenOptionsByInstance}
                       triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                       {...(policy.routerModelSelection === undefined
-                        ? { triggerLabel: gt("Local rules only") }
+                        ? { triggerLabel: gt`Local rules only` }
                         : {})}
                       {...(openProviderSetup ? { onOpenProviderSetup: openProviderSetup } : {})}
                       onInstanceModelChange={(instanceId, model) =>
@@ -607,7 +586,7 @@ export function OrchestrationSettingsPanel() {
                         size="xs"
                         variant="ghost"
                         disabled={fieldDisabled("routerModelSelection")}
-                        aria-label={gt("Clear classifier model")}
+                        aria-label={gt`Clear classifier model`}
                         onClick={() => write({ autoOrchestration: { routerModelSelection: null } })}
                       >
                         <XIcon aria-hidden />
@@ -626,16 +605,12 @@ export function OrchestrationSettingsPanel() {
               serverScoped
               settingKeys={["autoOrchestration"]}
               title={
-                supportsLeadMultiAgent
-                  ? gt("Multi-Agent lead model")
-                  : gt("Multi-Agent planner model")
+                supportsLeadMultiAgent ? gt`Multi-Agent lead model` : gt`Multi-Agent planner model`
               }
               description={
                 supportsLeadMultiAgent
-                  ? gt(
-                      "Leads Multi-Agent runs and coordinates subtasks across enabled providers. Leave unset to prefer Antigravity Orchestrator or the highest-priority model.",
-                    )
-                  : gt("Proposes structured task dependencies before workers run.")
+                  ? gt`Leads Multi-Agent runs and coordinates subtasks across enabled providers. Leave unset to prefer Antigravity Orchestrator or the highest-priority model.`
+                  : gt`Proposes structured task dependencies before workers run.`
               }
               {...(savedLeadWarning !== null
                 ? {
@@ -661,8 +636,8 @@ export function OrchestrationSettingsPanel() {
                       {...(policy.plannerModelSelection === undefined
                         ? {
                             triggerLabel: supportsLeadMultiAgent
-                              ? gt("Automatic (prefer Orchestrator)")
-                              : gt("Built-in plan"),
+                              ? gt`Automatic (prefer Orchestrator)`
+                              : gt`Built-in plan`,
                           }
                         : {})}
                       {...(openProviderSetup ? { onOpenProviderSetup: openProviderSetup } : {})}
@@ -682,9 +657,7 @@ export function OrchestrationSettingsPanel() {
                         variant="ghost"
                         disabled={fieldDisabled("plannerModelSelection")}
                         aria-label={
-                          supportsLeadMultiAgent
-                            ? gt("Clear lead model")
-                            : gt("Clear planner model")
+                          supportsLeadMultiAgent ? gt`Clear lead model` : gt`Clear planner model`
                         }
                         onClick={() =>
                           write({ autoOrchestration: { plannerModelSelection: null } })
@@ -705,10 +678,8 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Global fallback chain")}
-              description={gt(
-                "Ordered backup models tried when the preferred provider cannot run.",
-              )}
+              title={gt`Global fallback chain`}
+              description={gt`Ordered backup models tried when the preferred provider cannot run.`}
               managed={managed("globalFallbackChain")}
               control={
                 globalCandidate ? (
@@ -777,7 +748,7 @@ export function OrchestrationSettingsPanel() {
                             size="icon-xs"
                             variant="ghost"
                             disabled={fieldDisabled("globalFallbackChain") || position === 0}
-                            aria-label={gt("Move up")}
+                            aria-label={gt`Move up`}
                             onClick={() => {
                               const next = [...policy.globalFallbackChain];
                               const moved = next.splice(position, 1)[0]!;
@@ -795,7 +766,7 @@ export function OrchestrationSettingsPanel() {
                               fieldDisabled("globalFallbackChain") ||
                               position === policy.globalFallbackChain.length - 1
                             }
-                            aria-label={gt("Move down")}
+                            aria-label={gt`Move down`}
                             onClick={() => {
                               const next = [...policy.globalFallbackChain];
                               const moved = next.splice(position, 1)[0]!;
@@ -810,7 +781,7 @@ export function OrchestrationSettingsPanel() {
                             size="icon-xs"
                             variant="ghost"
                             disabled={fieldDisabled("globalFallbackChain")}
-                            aria-label={gt("Remove backup")}
+                            aria-label={gt`Remove backup`}
                             onClick={() =>
                               write({
                                 autoOrchestration: {
@@ -832,7 +803,7 @@ export function OrchestrationSettingsPanel() {
             </SettingsRow>
           </SettingsSection>
 
-          <SettingsSection id="orchestration-task-preferences" title={gt("Task preferences")}>
+          <SettingsSection id="orchestration-task-preferences" title={gt`Task preferences`}>
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
@@ -841,7 +812,7 @@ export function OrchestrationSettingsPanel() {
                 <div className="flex items-center gap-2">
                   {configuredTaskPrefCount > 0 ? (
                     <Badge variant="secondary" size="sm">
-                      {gt("{count} configured", { count: configuredTaskPrefCount })}
+                      {gt`${{ count: configuredTaskPrefCount }} configured`}
                     </Badge>
                   ) : null}
                   <Select
@@ -860,7 +831,7 @@ export function OrchestrationSettingsPanel() {
                     <SelectTrigger
                       size="sm"
                       className="w-full sm:w-44"
-                      aria-label={gt("Task category")}
+                      aria-label={gt`Task category`}
                     >
                       <SelectValue>
                         {(value: AutoOrchestrationTaskType | null) =>
@@ -882,9 +853,7 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Primary model for {task}", {
-                task: autoTaskTypeLabel(selectedTaskType, m),
-              })}
+              title={gt`Primary model for ${{ task: autoTaskTypeLabel(selectedTaskType, m) }}`}
               managed={managed("taskPreferences")}
               control={
                 taskPrimaryFallback ? (
@@ -899,7 +868,7 @@ export function OrchestrationSettingsPanel() {
                       modelOptionsByInstance={agentOptionsByInstance}
                       triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
                       {...(currentTaskPreference.primary === undefined
-                        ? { triggerLabel: gt("Automatic priority") }
+                        ? { triggerLabel: gt`Automatic priority` }
                         : {})}
                       onInstanceModelChange={(instanceId, model) =>
                         write({
@@ -940,7 +909,7 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Task backup chain")}
+              title={gt`Task backup chain`}
               managed={managed("taskPreferences")}
               control={
                 taskCandidate ? (
@@ -1013,7 +982,7 @@ export function OrchestrationSettingsPanel() {
                             size="icon-xs"
                             variant="ghost"
                             disabled={fieldDisabled("taskPreferences") || position === 0}
-                            aria-label={gt("Move up")}
+                            aria-label={gt`Move up`}
                             onClick={() => {
                               const next = [...currentTaskPreference.fallbacks];
                               const moved = next.splice(position, 1)[0]!;
@@ -1037,7 +1006,7 @@ export function OrchestrationSettingsPanel() {
                               fieldDisabled("taskPreferences") ||
                               position === currentTaskPreference.fallbacks.length - 1
                             }
-                            aria-label={gt("Move down")}
+                            aria-label={gt`Move down`}
                             onClick={() => {
                               const next = [...currentTaskPreference.fallbacks];
                               const moved = next.splice(position, 1)[0]!;
@@ -1058,7 +1027,7 @@ export function OrchestrationSettingsPanel() {
                             size="icon-xs"
                             variant="ghost"
                             disabled={fieldDisabled("taskPreferences")}
-                            aria-label={gt("Remove backup")}
+                            aria-label={gt`Remove backup`}
                             onClick={() =>
                               write({
                                 autoOrchestration: {
@@ -1084,14 +1053,12 @@ export function OrchestrationSettingsPanel() {
             </SettingsRow>
           </SettingsSection>
 
-          <SettingsSection id="orchestration-provider-policies" title={gt("Provider policies")}>
+          <SettingsSection id="orchestration-provider-policies" title={gt`Provider policies`}>
             {serverProviders.length === 0 ? (
               <SettingsRow
                 {...setting("orchestration-provider-policies")}
-                title={gt("No providers discovered")}
-                description={gt(
-                  "Connect an environment with configured providers to tune per-provider rules.",
-                )}
+                title={gt`No providers discovered`}
+                description={gt`Connect an environment with configured providers to tune per-provider rules.`}
               />
             ) : (
               serverProviders.map((provider) => {
@@ -1109,13 +1076,8 @@ export function OrchestrationSettingsPanel() {
                     title={instanceLabel}
                     description={
                       instancePolicy.allowedTaskTypes === undefined
-                        ? gt("Priority {priority} · All task types", {
-                            priority: instancePolicy.priority,
-                          })
-                        : gt("Priority {priority} · {count} allowed tasks", {
-                            priority: instancePolicy.priority,
-                            count: instancePolicy.allowedTaskTypes.length,
-                          })
+                        ? gt`Priority ${{ priority: instancePolicy.priority }} · All task types`
+                        : gt`Priority ${{ priority: instancePolicy.priority }} · ${{ count: instancePolicy.allowedTaskTypes.length }} allowed tasks`
                     }
                     managed={managed("providerPolicies")}
                     control={
@@ -1125,7 +1087,7 @@ export function OrchestrationSettingsPanel() {
                           min={0}
                           max={10_000}
                           disabled={fieldDisabled("providerPolicies")}
-                          ariaLabel={gt("{provider} priority", { provider: instanceLabel })}
+                          ariaLabel={gt`${{ provider: instanceLabel }} priority`}
                           onCommit={(next) => {
                             if (next !== null) {
                               write({
@@ -1158,21 +1120,19 @@ export function OrchestrationSettingsPanel() {
                             disabled={fieldDisabled("providerPolicies")}
                             size="sm"
                             className="w-full sm:w-44"
-                            aria-label={gt("{provider} preferred model", {
-                              provider: instanceLabel,
-                            })}
+                            aria-label={gt`${{ provider: instanceLabel }} preferred model`}
                           >
                             <SelectValue>
                               {(value: string | null) =>
                                 value === null || value === "__default__"
-                                  ? gt("Provider default")
+                                  ? gt`Provider default`
                                   : (provider.models.find((model) => model.slug === value)?.name ??
                                     value)
                               }
                             </SelectValue>
                           </SelectTrigger>
                           <SelectPopup align="end" alignItemWithTrigger={false}>
-                            <SelectItem value="__default__">{gt("Provider default")}</SelectItem>
+                            <SelectItem value="__default__">{gt`Provider default`}</SelectItem>
                             {provider.models.map((model) => (
                               <SelectItem key={model.slug} value={model.slug}>
                                 {model.name}
@@ -1181,7 +1141,7 @@ export function OrchestrationSettingsPanel() {
                           </SelectPopup>
                         </Select>
                         <Switch
-                          aria-label={gt("Allow Auto on {provider}", { provider: instanceLabel })}
+                          aria-label={gt`Allow Auto on ${{ provider: instanceLabel }}`}
                           checked={instancePolicy.enabledForAuto}
                           disabled={fieldDisabled("providerPolicies")}
                           onCheckedChange={(checked) =>
@@ -1252,7 +1212,7 @@ export function OrchestrationSettingsPanel() {
             )}
           </SettingsSection>
 
-          <SettingsSection id="orchestration-budgets" title={gt("Delegation limits & budgets")}>
+          <SettingsSection id="orchestration-budgets" title={gt`Delegation limits & budgets`}>
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
@@ -1264,7 +1224,7 @@ export function OrchestrationSettingsPanel() {
                   min={1}
                   max={8}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Max concurrent tasks")}
+                  ariaLabel={gt`Max concurrent tasks`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { maxConcurrentTasks: next } } });
@@ -1276,7 +1236,7 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Max delegation depth")}
+              title={gt`Max delegation depth`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1284,7 +1244,7 @@ export function OrchestrationSettingsPanel() {
                   min={1}
                   max={5}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Max delegation depth")}
+                  ariaLabel={gt`Max delegation depth`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { maxDepth: next } } });
@@ -1296,7 +1256,7 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Max tasks per Multi-Agent plan")}
+              title={gt`Max tasks per Multi-Agent plan`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1304,7 +1264,7 @@ export function OrchestrationSettingsPanel() {
                   min={1}
                   max={100}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Max tasks per Multi-Agent plan")}
+                  ariaLabel={gt`Max tasks per Multi-Agent plan`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { maxTasksPerRun: next } } });
@@ -1316,7 +1276,7 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Max total runs per lineage")}
+              title={gt`Max total runs per lineage`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1324,7 +1284,7 @@ export function OrchestrationSettingsPanel() {
                   min={1}
                   max={200}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Max total runs per lineage")}
+                  ariaLabel={gt`Max total runs per lineage`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { maxTotalRuns: next } } });
@@ -1336,8 +1296,8 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Estimated token budget")}
-              description={gt("Leave empty for no token budget cap across delegated children.")}
+              title={gt`Estimated token budget`}
+              description={gt`Leave empty for no token budget cap across delegated children.`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1345,9 +1305,9 @@ export function OrchestrationSettingsPanel() {
                   min={1_000}
                   max={50_000_000}
                   allowEmpty
-                  placeholder={gt("Unlimited")}
+                  placeholder={gt`Unlimited`}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Estimated token budget")}
+                  ariaLabel={gt`Estimated token budget`}
                   onCommit={(next) =>
                     write({ autoOrchestration: { delegation: { maxEstimatedTokens: next } } })
                   }
@@ -1357,10 +1317,8 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Task timeout (seconds)")}
-              description={gt(
-                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
-              )}
+              title={gt`Task timeout (seconds)`}
+              description={gt`Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1368,7 +1326,7 @@ export function OrchestrationSettingsPanel() {
                   min={15}
                   max={3600}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Task timeout (seconds)")}
+                  ariaLabel={gt`Task timeout (seconds)`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { taskTimeoutSeconds: next } } });
@@ -1380,10 +1338,8 @@ export function OrchestrationSettingsPanel() {
             <SettingsRow
               serverScoped
               settingKeys={["autoOrchestration"]}
-              title={gt("Total wall-clock timeout (seconds)")}
-              description={gt(
-                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
-              )}
+              title={gt`Total wall-clock timeout (seconds)`}
+              description={gt`Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.`}
               managed={managed("delegation")}
               control={
                 <BoundedNumberField
@@ -1391,7 +1347,7 @@ export function OrchestrationSettingsPanel() {
                   min={60}
                   max={7200}
                   disabled={fieldDisabled("delegation")}
-                  ariaLabel={gt("Total wall-clock timeout (seconds)")}
+                  ariaLabel={gt`Total wall-clock timeout (seconds)`}
                   onCommit={(next) => {
                     if (next !== null) {
                       write({ autoOrchestration: { delegation: { maxWallClockSeconds: next } } });

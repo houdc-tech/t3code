@@ -199,7 +199,7 @@ function quotedPatchPath(path: string): string {
 }
 
 // Diff parsers split at Git headers once one exists, so each file of a multi-file patch needs its own.
-function codexMultiFilePatch(
+function codexFileChangePatch(
   changes: ReadonlyArray<CodexSchema.V2ItemCompletedNotification__FileUpdateChange>,
 ): string {
   return changes
@@ -1909,13 +1909,14 @@ export const makeCodexAppServerSpawnCommand = Effect.fn(
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
   });
-  return ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+  const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.env === undefined ? {} : { env: input.env }),
     ...(input.extendEnv === undefined ? {} : { extendEnv: input.extendEnv }),
     shell: spawnCommand.shell,
     forceKillAfter: CODEX_APP_SERVER_FORCE_KILL_AFTER,
   });
+  return { command, unit: launch.unit };
 });
 
 function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): unknown {
@@ -2109,12 +2110,14 @@ export const layerAppServerClientFactory: Layer.Layer<
           cwd: yield* HostProcess.WorkingDirectory,
           environment,
         }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
-        const command = yield* makeCodexAppServerSpawnCommand({
+        const { command, unit } = yield* makeCodexAppServerSpawnCommand({
           command: binaryPath,
           args,
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
+        // Finalizers run in reverse order: reap detached work after terminating the app-server.
+        if (unit !== undefined) yield* Scope.addFinalizer(scope, agentScope.stop(unit));
         const handle = yield* spawner.spawn(command).pipe(
           Effect.provideService(Scope.Scope, scope),
           Effect.mapError(
@@ -4760,8 +4763,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(item.status === "declined" ? { toolNonExecutionKind: "declined" } : {}),
               type: "file_change",
               fileName: firstChange.path,
+              // A lone added or deleted file's contents can themselves look like a patch.
               diffStr:
-                item.changes.length > 1 ? codexMultiFilePatch(item.changes) : firstChange.diff,
+                item.changes.length > 1 ||
+                (firstChange.kind.type !== "update" && firstChange.diff.length > 0)
+                  ? codexFileChangePatch(item.changes)
+                  : firstChange.diff,
               changes: item.changes.map((change) => {
                 const movePath = change.kind.type === "update" ? change.kind.move_path : undefined;
                 return movePath
@@ -8401,6 +8408,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   threadId: turnInput.threadId,
                   mcpSession,
                   stdioMcpServers,
+                  reasoningEffort: codexReasoningEffort(models, turnInput.modelSelection),
                 }),
               }).pipe(withAppServerDeadline("thread/resume"));
             }
@@ -8899,7 +8907,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers,
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : {
+                        modelSelection: threadInput.modelSelection,
+                        // A loaded thread runs at its load effort; a higher turn/start effort is ignored.
+                        reasoningEffort: codexReasoningEffort(
+                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
+                          threadInput.modelSelection,
+                        ),
+                      }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),
@@ -10089,7 +10104,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   stdioMcpServers,
                   ...(threadInput.modelSelection === undefined
                     ? {}
-                    : { modelSelection: threadInput.modelSelection }),
+                    : {
+                        modelSelection: threadInput.modelSelection,
+                        reasoningEffort: codexReasoningEffort(
+                          adapterOptions.models === undefined ? [] : yield* adapterOptions.models,
+                          threadInput.modelSelection,
+                        ),
+                      }),
                   ...(threadInput.runtimePolicy === undefined
                     ? {}
                     : { runtimePolicy: threadInput.runtimePolicy }),

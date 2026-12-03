@@ -135,7 +135,9 @@ import Migration0121 from "./Migrations/121_AgentFeedbackErrorCode.ts";
 import Migration0122 from "./Migrations/122_WorkflowOpenedRunReceipts.ts";
 import Migration0123 from "./Migrations/123_WorkflowRunTagIndex.ts";
 import Migration0124 from "./Migrations/124_PullRequestThreadIndex.ts";
-import Migration0125 from "./Migrations/125_DelegatedCompletionParentRunIndex.ts";
+import Migration0125 from "./Migrations/125_WorkflowRunReferenceLookup.ts";
+import Migration0126 from "./Migrations/126_ScheduledTaskPendingOutcome.ts";
+import Migration0127 from "./Migrations/127_DelegatedCompletionParentRunIndex.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -263,7 +265,9 @@ const migrationEntries = [
   [122, "WorkflowOpenedRunReceipts", Migration0122],
   [123, "WorkflowRunTagIndex", Migration0123],
   [124, "PullRequestThreadIndex", Migration0124],
-  [125, "DelegatedCompletionParentRunIndex", Migration0125],
+  [125, "WorkflowRunReferenceLookup", Migration0125],
+  [126, "ScheduledTaskPendingOutcome", Migration0126],
+  [127, "DelegatedCompletionParentRunIndex", Migration0127],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);
@@ -334,7 +338,10 @@ export const hasPendingMigrations = Effect.fn("hasPendingMigrations")(function* 
   const rows = yield* sql<{ readonly latestId: number | null; readonly previewRows: number }>`
     SELECT
       MAX(migration_id) AS latestId,
-      SUM(name = 'OrchestrationV2' AND migration_id IN (53, 54)) AS previewRows
+      SUM(
+        (name = 'OrchestrationV2' AND migration_id IN (53, 54)) OR
+        (name = 'DelegatedCompletionParentRunIndex' AND migration_id = 125)
+      ) AS previewRows
     FROM effect_sql_migrations
   `;
   const row = rows[0];

@@ -252,14 +252,10 @@ export function AutoOrchestrationSettingsSections(props: {
       referenceTextGenerators: targets[0]?.settings.textGenerators,
     });
     if (reason === "unsupported_mcp") {
-      return gt(
-        "Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.",
-      );
+      return gt`Cannot lead Multi-Agent runs: this provider does not expose T3 MCP delegation tools.`;
     }
     if (reason === "unavailable") {
-      return gt(
-        "Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.",
-      );
+      return gt`Cannot lead Multi-Agent runs: this model is not available on every Lead environment in scope.`;
     }
     return undefined;
   };
@@ -271,13 +267,9 @@ export function AutoOrchestrationSettingsSections(props: {
     : null;
   const savedLeadWarning =
     savedLeadIneligibilityReason === "unsupported_mcp"
-      ? gt(
-          "Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.",
-        )
+      ? gt`Selected lead provider does not expose T3 MCP delegation tools; Multi-Agent runs will fall back to another eligible provider.`
       : savedLeadIneligibilityReason === "unavailable"
-        ? gt(
-            "Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.",
-          )
+        ? gt`Selected lead model is unavailable on a Lead environment in scope; Multi-Agent runs will fall back to another eligible model.`
         : undefined;
   const managedModelsReason =
     managed("plannerModelSelection") ??
@@ -289,14 +281,14 @@ export function AutoOrchestrationSettingsSections(props: {
       : (savedLeadWarning ?? managedModelsReason);
 
   const modeNames = {
-    manual: gt("Manual", { $context: "manual model selection" }),
-    auto: gt("Auto", { $context: "automatic model selection" }),
-    "multi-agent": gt("Multi-Agent", { $context: "coordinated execution mode" }),
+    manual: gt({ context: "manual model selection" })`Manual`,
+    auto: gt({ context: "automatic model selection" })`Auto`,
+    "multi-agent": gt({ context: "coordinated execution mode" })`Multi-Agent`,
   } satisfies Record<ExecutionMode, string>;
   const reviewNames = {
-    off: gt("Off", { $context: "setting disabled" }),
-    "when-writing": gt("When code changes"),
-    always: gt("Always"),
+    off: gt({ context: "setting disabled" })`Off`,
+    "when-writing": gt`When code changes`,
+    always: gt`Always`,
   } satisfies Record<AutoOrchestrationSettings["reviewPolicy"], string>;
   const reviewPolicies = ["off", "when-writing", "always"] as const;
 
@@ -318,15 +310,15 @@ export function AutoOrchestrationSettingsSections(props: {
   return (
     <>
       <SettingsSection
-        title={gt("Routing & execution")}
+        title={gt`Routing & execution`}
         footer={
           supported
             ? managed("enabled")
-            : gt("Update the selected environments to configure Auto Orchestration.")
+            : gt`Update the selected environments to configure Auto Orchestration.`
         }
       >
         <SettingsSwitchRow
-          label={gt("Enable Auto Orchestration")}
+          label={gt`Enable Auto Orchestration`}
           value={uniform("enabled") ?? null}
           disabled={!supported || fieldLocked("enabled")}
           onValueChange={(enabled) => write({ autoOrchestration: { enabled } })}
@@ -334,12 +326,10 @@ export function AutoOrchestrationSettingsSections(props: {
         {supported ? (
           <>
             <SettingsSwitchRow
-              label={gt("Escalate complex requests")}
+              label={gt`Escalate complex requests`}
               subtitle={
                 autoEscalateManaged ??
-                gt(
-                  "Automatically switch Auto turns to Lead-Agent coordination when delegation helps.",
-                )
+                gt`Automatically switch Auto turns to Lead-Agent coordination when delegation helps.`
               }
               value={uniform("autoEscalateToMultiAgent") ?? null}
               disabled={!supportsMultiAgent || fieldLocked("autoEscalateToMultiAgent")}
@@ -348,7 +338,7 @@ export function AutoOrchestrationSettingsSections(props: {
               }
             />
             <SettingsSwitchRow
-              label={gt("Allow cross-provider delegation")}
+              label={gt`Allow cross-provider delegation`}
               {...(crossProviderManaged === undefined ? {} : { subtitle: crossProviderManaged })}
               value={uniform("allowCrossProviderDelegation") ?? null}
               disabled={fieldLocked("allowCrossProviderDelegation")}
@@ -363,7 +353,7 @@ export function AutoOrchestrationSettingsSections(props: {
       {supported ? (
         <>
           <SettingsSection
-            title={gt("Default execution mode")}
+            title={gt`Default execution mode`}
             footer={managed("defaultExecutionMode")}
           >
             {ExecutionMode.literals.map((defaultExecutionMode, index) => (
@@ -382,14 +372,14 @@ export function AutoOrchestrationSettingsSections(props: {
           </SettingsSection>
 
           <SettingsSection
-            title={gt("Fallback & independent review")}
+            title={gt`Fallback & independent review`}
             footer={reviewRoundsManaged ?? managed("reviewPolicy")}
           >
             <SettingsSwitchRow
-              label={gt("Retry before a prompt is sent")}
+              label={gt`Retry before a prompt is sent`}
               subtitle={
                 startupRetryManaged ??
-                gt("Try a fallback provider if opening the initial session fails.")
+                gt`Try a fallback provider if opening the initial session fails.`
               }
               value={uniform("fallbackOnStartupFailure") ?? null}
               disabled={fieldLocked("fallbackOnStartupFailure")}
@@ -398,12 +388,10 @@ export function AutoOrchestrationSettingsSections(props: {
               }
             />
             <SettingsSwitchRow
-              label={gt("Retry safe runtime failures")}
+              label={gt`Retry safe runtime failures`}
               subtitle={
                 runtimeRetryManaged ??
-                gt(
-                  "Automatically switch providers on rate limits or transport errors when no side effects occurred.",
-                )
+                gt`Automatically switch providers on rate limits or transport errors when no side effects occurred.`
               }
               value={uniform("fallbackOnRuntimeFailure") ?? null}
               disabled={fieldLocked("fallbackOnRuntimeFailure")}
@@ -423,7 +411,7 @@ export function AutoOrchestrationSettingsSections(props: {
             ))}
             <NumberSettingRow
               separated
-              label={gt("Max review rounds")}
+              label={gt`Max review rounds`}
               value={uniform("maxReviewRounds") ?? reference.maxReviewRounds}
               min={0}
               max={2}
@@ -432,13 +420,13 @@ export function AutoOrchestrationSettingsSections(props: {
             />
           </SettingsSection>
 
-          <SettingsSection title={gt("Models & fallback chain")} footer={modelsSectionFooter}>
+          <SettingsSection title={gt`Models & fallback chain`} footer={modelsSectionFooter}>
             <ListRow
-              label={gt("Ambiguous prompt router")}
+              label={gt`Ambiguous prompt router`}
               description={
                 reference.routerModelSelection
                   ? selectionSummary(reference.routerModelSelection, providers)
-                  : gt("Local rules only")
+                  : gt`Local rules only`
               }
               disabled={fieldLocked("routerModelSelection")}
               onPress={() => togglePicker("router")}
@@ -447,7 +435,7 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListChoiceRow
                   separated
-                  label={gt("Local rules only")}
+                  label={gt`Local rules only`}
                   selected={reference.routerModelSelection === undefined}
                   disabled={fieldLocked("routerModelSelection")}
                   onPress={() => {
@@ -472,15 +460,13 @@ export function AutoOrchestrationSettingsSections(props: {
             ) : null}
 
             <ListRow
-              label={
-                supportsLeadMultiAgent ? gt("Multi-Agent lead model") : gt("Multi-Agent planner")
-              }
+              label={supportsLeadMultiAgent ? gt`Multi-Agent lead model` : gt`Multi-Agent planner`}
               description={
                 reference.plannerModelSelection
                   ? selectionSummary(reference.plannerModelSelection, providers)
                   : supportsLeadMultiAgent
-                    ? gt("Automatic (prefer Orchestrator)")
-                    : gt("Built-in plan")
+                    ? gt`Automatic (prefer Orchestrator)`
+                    : gt`Built-in plan`
               }
               disabled={fieldLocked("plannerModelSelection")}
               onPress={() => togglePicker("planner")}
@@ -490,9 +476,7 @@ export function AutoOrchestrationSettingsSections(props: {
                 <ListChoiceRow
                   separated
                   label={
-                    supportsLeadMultiAgent
-                      ? gt("Automatic (prefer Orchestrator)")
-                      : gt("Built-in plan")
+                    supportsLeadMultiAgent ? gt`Automatic (prefer Orchestrator)` : gt`Built-in plan`
                   }
                   selected={reference.plannerModelSelection === undefined}
                   disabled={fieldLocked("plannerModelSelection")}
@@ -532,7 +516,7 @@ export function AutoOrchestrationSettingsSections(props: {
                 key={`global-fallback:${key}`}
                 icon="trash"
                 label={`${position + 1}. ${selectionSummary(entry, providers)}`}
-                description={gt("Tap to remove backup")}
+                description={gt`Tap to remove backup`}
                 disabled={fieldLocked("globalFallbackChain")}
                 onPress={() =>
                   write({
@@ -550,10 +534,8 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListRow
                   icon="plus"
-                  label={gt("Add global backup model")}
-                  description={gt("{count} / 8 configured", {
-                    count: reference.globalFallbackChain.length,
-                  })}
+                  label={gt`Add global backup model`}
+                  description={gt`${{ count: reference.globalFallbackChain.length }} / 8 configured`}
                   disabled={fieldLocked("globalFallbackChain")}
                   onPress={() => togglePicker("globalBackup")}
                 />
@@ -582,9 +564,9 @@ export function AutoOrchestrationSettingsSections(props: {
             ) : null}
           </SettingsSection>
 
-          <SettingsSection title={gt("Task preferences")} footer={managed("taskPreferences")}>
+          <SettingsSection title={gt`Task preferences`} footer={managed("taskPreferences")}>
             <ListRow
-              label={gt("Task category")}
+              label={gt`Task category`}
               detail={autoTaskTypeLabel(selectedTaskType, m)}
               disabled={fieldLocked("taskPreferences")}
               onPress={() => togglePicker("taskType")}
@@ -606,11 +588,11 @@ export function AutoOrchestrationSettingsSections(props: {
               : null}
 
             <ListRow
-              label={gt("Primary model")}
+              label={gt`Primary model`}
               description={
                 currentTaskPref.primary
                   ? selectionSummary(currentTaskPref.primary, providers)
-                  : gt("Automatic")
+                  : gt`Automatic`
               }
               disabled={fieldLocked("taskPreferences")}
               onPress={() => togglePicker("taskPrimary")}
@@ -619,7 +601,7 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListChoiceRow
                   separated
-                  label={gt("Automatic")}
+                  label={gt`Automatic`}
                   selected={currentTaskPref.primary === undefined}
                   disabled={fieldLocked("taskPreferences")}
                   onPress={() => {
@@ -658,7 +640,7 @@ export function AutoOrchestrationSettingsSections(props: {
                 key={`task-fallback:${selectedTaskType}:${key}`}
                 icon="trash"
                 label={`${position + 1}. ${selectionSummary(entry, providers)}`}
-                description={gt("Tap to remove task backup")}
+                description={gt`Tap to remove task backup`}
                 disabled={fieldLocked("taskPreferences")}
                 onPress={() =>
                   write({
@@ -678,10 +660,8 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListRow
                   icon="plus"
-                  label={gt("Add task backup model")}
-                  description={gt("{count} / 8 configured", {
-                    count: currentTaskPref.fallbacks.length,
-                  })}
+                  label={gt`Add task backup model`}
+                  description={gt`${{ count: currentTaskPref.fallbacks.length }} / 8 configured`}
                   disabled={fieldLocked("taskPreferences")}
                   onPress={() => togglePicker("taskBackup")}
                 />
@@ -715,7 +695,7 @@ export function AutoOrchestrationSettingsSections(props: {
           </SettingsSection>
 
           {providers.length > 0 ? (
-            <SettingsSection title={gt("Provider policies")} footer={managed("providerPolicies")}>
+            <SettingsSection title={gt`Provider policies`} footer={managed("providerPolicies")}>
               {providers.map((provider) => {
                 const instanceId = ProviderInstanceId.make(provider.instanceId);
                 const instancePolicy = providerPoliciesMap.get(provider.instanceId) ?? {
@@ -726,7 +706,7 @@ export function AutoOrchestrationSettingsSections(props: {
                 return (
                   <View key={provider.instanceId}>
                     <SettingsSwitchRow
-                      label={gt("Use {provider} in Auto", { provider: label })}
+                      label={gt`Use ${{ provider: label }} in Auto`}
                       value={instancePolicy.enabledForAuto}
                       disabled={fieldLocked("providerPolicies")}
                       onValueChange={(enabledForAuto) =>
@@ -739,8 +719,8 @@ export function AutoOrchestrationSettingsSections(props: {
                     />
                     <NumberSettingRow
                       separated
-                      label={gt("{provider} priority", { provider: label })}
-                      description={gt("Lower runs first (default 100)")}
+                      label={gt`${{ provider: label }} priority`}
+                      description={gt`Lower runs first (default 100)`}
                       value={instancePolicy.priority}
                       min={0}
                       max={1000}
@@ -759,9 +739,9 @@ export function AutoOrchestrationSettingsSections(props: {
             </SettingsSection>
           ) : null}
 
-          <SettingsSection title={gt("Delegation limits & budgets")} footer={managed("delegation")}>
+          <SettingsSection title={gt`Delegation limits & budgets`} footer={managed("delegation")}>
             <NumberSettingRow
-              label={gt("Max concurrent tasks")}
+              label={gt`Max concurrent tasks`}
               value={reference.delegation.maxConcurrentTasks}
               min={1}
               max={8}
@@ -772,7 +752,7 @@ export function AutoOrchestrationSettingsSections(props: {
             />
             <NumberSettingRow
               separated
-              label={gt("Max delegation depth")}
+              label={gt`Max delegation depth`}
               value={reference.delegation.maxDepth}
               min={1}
               max={5}
@@ -783,7 +763,7 @@ export function AutoOrchestrationSettingsSections(props: {
             />
             <NumberSettingRow
               separated
-              label={gt("Max tasks per Multi-Agent plan")}
+              label={gt`Max tasks per Multi-Agent plan`}
               value={reference.delegation.maxTasksPerRun}
               min={1}
               max={100}
@@ -794,7 +774,7 @@ export function AutoOrchestrationSettingsSections(props: {
             />
             <NumberSettingRow
               separated
-              label={gt("Max total runs per lineage")}
+              label={gt`Max total runs per lineage`}
               value={reference.delegation.maxTotalRuns}
               min={1}
               max={200}
@@ -805,10 +785,8 @@ export function AutoOrchestrationSettingsSections(props: {
             />
             <NumberSettingRow
               separated
-              label={gt("Task timeout (minutes)")}
-              description={gt(
-                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
-              )}
+              label={gt`Task timeout (minutes)`}
+              description={gt`Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.`}
               value={taskMinutes}
               min={1}
               max={60}
@@ -819,10 +797,8 @@ export function AutoOrchestrationSettingsSections(props: {
             />
             <NumberSettingRow
               separated
-              label={gt("Wall-clock timeout (minutes)")}
-              description={gt(
-                "Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.",
-              )}
+              label={gt`Wall-clock timeout (minutes)`}
+              description={gt`Applies only to legacy task-graph Multi-Agent runs, not Lead Agent runs.`}
               value={wallMinutes}
               min={1}
               max={120}
@@ -834,10 +810,10 @@ export function AutoOrchestrationSettingsSections(props: {
               }
             />
             <ListRow
-              label={gt("Estimated token budget")}
+              label={gt`Estimated token budget`}
               detail={
                 reference.delegation.maxEstimatedTokens === undefined
-                  ? gt("Unlimited")
+                  ? gt`Unlimited`
                   : reference.delegation.maxEstimatedTokens.toLocaleString()
               }
               disabled={fieldLocked("delegation")}
@@ -847,7 +823,7 @@ export function AutoOrchestrationSettingsSections(props: {
               <>
                 <ListChoiceRow
                   separated
-                  label={gt("Unlimited")}
+                  label={gt`Unlimited`}
                   selected={reference.delegation.maxEstimatedTokens === undefined}
                   disabled={fieldLocked("delegation")}
                   onPress={() => {

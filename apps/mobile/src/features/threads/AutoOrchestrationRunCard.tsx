@@ -21,8 +21,6 @@ import {
   blockedAutoRuntimeFallback,
 } from "@t3tools/shared/autoSideEffectGuard";
 import { useGT, useMessages } from "gt-react-native";
-
-type MessageResolver = ReturnType<typeof useMessages>;
 import { useState } from "react";
 import { Pressable, View } from "react-native";
 
@@ -69,7 +67,6 @@ function AutoGraphPanel(props: {
   readonly onOpenChildThread?: ((childThreadId: ThreadId) => void) | undefined;
 }) {
   const gt = useGT();
-  const m = useMessages();
   const {
     data: summary,
     isPending,
@@ -92,7 +89,7 @@ function AutoGraphPanel(props: {
   if (isPending && summary === null) {
     return (
       <Text textRole="caption" className="mt-2 text-foreground-muted">
-        {gt("Loading Multi-Agent task graph…")}
+        {gt`Loading Multi-Agent task graph…`}
       </Text>
     );
   }
@@ -100,28 +97,21 @@ function AutoGraphPanel(props: {
   if (summary === null) {
     return (
       <Text textRole="caption" className="mt-2 text-foreground-muted">
-        {gt("Task graph is unavailable for this run.")}
+        {gt`Task graph is unavailable for this run.`}
       </Text>
     );
   }
 
-  return (
-    <AutoGraphSummaryView
-      summary={summary}
-      m={m}
-      gt={gt}
-      onOpenChildThread={props.onOpenChildThread}
-    />
-  );
+  return <AutoGraphSummaryView summary={summary} onOpenChildThread={props.onOpenChildThread} />;
 }
 
 function AutoGraphSummaryView(props: {
   readonly summary: AutoGraphSummary;
-  readonly m: MessageResolver;
-  readonly gt: ReturnType<typeof useGT>;
   readonly onOpenChildThread?: ((childThreadId: ThreadId) => void) | undefined;
 }) {
-  const { summary, m, gt } = props;
+  const gt = useGT();
+  const m = useMessages();
+  const { summary } = props;
   const verificationTasks = summary.tasks.filter(
     (task) => task.kind === "test" || task.kind === "review",
   );
@@ -150,11 +140,8 @@ function AutoGraphSummaryView(props: {
 
       {verificationTasks.length > 0 ? (
         <Text textRole="caption" className="text-foreground-muted">
-          {gt("Verification & review: {passed}/{total} passed", {
-            passed: verificationPassed,
-            total: verificationTasks.length,
-          })}
-          {hasSameProviderReview ? ` · ${gt("Same provider review")}` : ""}
+          {gt`Verification & review: ${{ passed: verificationPassed }}/${{ total: verificationTasks.length }} passed`}
+          {hasSameProviderReview ? ` · ${gt`Same provider review`}` : ""}
         </Text>
       ) : null}
 
@@ -268,7 +255,7 @@ export function AutoOrchestrationRunCard(props: {
               tintColorClassName="accent-warning"
             />
             <Text textRole="footnote" className="min-w-0 flex-1 font-t3-medium text-foreground">
-              {gt("Auto paused retry after side effects")}
+              {gt`Auto paused retry after side effects`}
             </Text>
           </View>
           <Text textRole="caption" className="text-foreground-muted">
@@ -284,7 +271,7 @@ export function AutoOrchestrationRunCard(props: {
                 className="active:opacity-70"
               >
                 <Text textRole="caption" className="font-t3-medium text-primary-text">
-                  {gt("Switch to Manual")}
+                  {gt`Switch to Manual`}
                 </Text>
               </Pressable>
             ) : null}
@@ -294,7 +281,7 @@ export function AutoOrchestrationRunCard(props: {
               className="active:opacity-70"
             >
               <Text textRole="caption" className="text-foreground-muted">
-                {gt("Dismiss")}
+                {gt`Dismiss`}
               </Text>
             </Pressable>
           </View>
@@ -307,8 +294,8 @@ export function AutoOrchestrationRunCard(props: {
             <View className="min-w-0 flex-1 flex-row flex-wrap items-center gap-1.5">
               <Text textRole="footnote" className="font-t3-medium text-foreground">
                 {isMultiAgent
-                  ? gt("Multi-Agent", { $context: "coordinated execution mode" })
-                  : gt("Auto", { $context: "automatic model selection" })}
+                  ? gt({ context: "coordinated execution mode" })`Multi-Agent`
+                  : gt({ context: "automatic model selection" })`Auto`}
               </Text>
               <Text textRole="caption" className="font-mono text-foreground-muted">
                 {latestAutoRun.providerInstanceId} · {latestAutoRun.modelSelection.model}
@@ -321,7 +308,7 @@ export function AutoOrchestrationRunCard(props: {
                 className="active:opacity-70"
               >
                 <Text textRole="caption" className="font-t3-medium text-primary-text">
-                  {gt("Switch to Manual")}
+                  {gt`Switch to Manual`}
                 </Text>
               </Pressable>
             ) : null}
@@ -341,7 +328,7 @@ export function AutoOrchestrationRunCard(props: {
                 className="active:opacity-70"
               >
                 <Text textRole="caption" className="font-t3-medium text-primary-text">
-                  {graphExpanded ? gt("Hide task graph") : gt("Task graph")}
+                  {graphExpanded ? gt`Hide task graph` : gt`Task graph`}
                 </Text>
               </Pressable>
             ) : null}
@@ -352,7 +339,7 @@ export function AutoOrchestrationRunCard(props: {
                 className="active:opacity-70"
               >
                 <Text textRole="caption" className="text-foreground-muted">
-                  {gt("Attempts ({count})", { count: auditChain.length })}
+                  {gt`Attempts (${{ count: auditChain.length }})`}
                 </Text>
               </Pressable>
             ) : null}

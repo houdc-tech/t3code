@@ -14,8 +14,8 @@ import type {
 } from "@t3tools/contracts";
 import type { AutoSideEffectTurnItem } from "@t3tools/shared/autoSideEffectGuard";
 import { resolveSelectableModel } from "@t3tools/shared/model";
-import { mFallback, msg } from "gt-i18n";
-import type { MFunctionType } from "gt-i18n/types";
+import { mFallback, msg, type Msg } from "gt-i18n";
+import type { M } from "gt-i18n";
 
 const TERMINAL_PHASES: ReadonlySet<AutoGraphSummary["phase"]> = new Set([
   "completed",
@@ -42,19 +42,19 @@ const ROUTING_REASON_LABELS: Readonly<Record<AutoRoutingDecision["reason"], stri
 /** Localized label explaining why Auto selected a model for a run. */
 export function autoRoutingReasonLabel(
   reason: AutoRoutingDecision["reason"],
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(ROUTING_REASON_LABELS[reason]);
 }
 
-const TASK_TYPE_LABELS: Readonly<Record<AutoOrchestrationTaskType, string>> = {
+const TASK_TYPE_LABELS: Readonly<Record<AutoOrchestrationTaskType, string | Msg>> = {
   qa: msg("Q&A"),
   code_edit: msg("Code edit"),
   debug: msg("Debugging"),
   refactor: msg("Refactoring"),
   architecture: msg("Architecture"),
   research: msg("Research"),
-  review: msg("Review", { $context: "auto-orchestration task type" }),
+  review: msg({ context: "auto-orchestration task type" })`Review`,
   test: msg("Testing"),
   ops: msg("Operations"),
 };
@@ -62,7 +62,7 @@ const TASK_TYPE_LABELS: Readonly<Record<AutoOrchestrationTaskType, string>> = {
 /** Localized label for an Auto orchestration task category. */
 export function autoTaskTypeLabel(
   taskType: AutoOrchestrationTaskType,
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(TASK_TYPE_LABELS[taskType]);
 }
@@ -81,29 +81,29 @@ const GRAPH_PHASE_LABELS: Readonly<Record<AutoGraphSummary["phase"], string>> = 
 /** Localized label for an Auto Multi-Agent graph phase. */
 export function autoGraphPhaseLabel(
   phase: AutoGraphSummary["phase"],
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(GRAPH_PHASE_LABELS[phase]);
 }
 
-const TASK_KIND_LABELS: Readonly<Record<AutoGraphSummaryTask["kind"], string>> = {
+const TASK_KIND_LABELS: Readonly<Record<AutoGraphSummaryTask["kind"], string | Msg>> = {
   analysis: msg("Analysis"),
   implementation: msg("Implementation"),
-  review: msg("Review", { $context: "auto-orchestration node kind" }),
+  review: msg({ context: "auto-orchestration node kind" })`Review`,
   test: msg("Verification"),
 };
 
 /** Localized label for a DAG task node kind. */
 export function autoTaskKindLabel(
   kind: AutoGraphSummaryTask["kind"],
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(TASK_KIND_LABELS[kind]);
 }
 
-const TASK_STATUS_LABELS: Readonly<Record<AutoGraphSummaryTask["status"], string>> = {
+const TASK_STATUS_LABELS: Readonly<Record<AutoGraphSummaryTask["status"], string | Msg>> = {
   pending: msg("Pending"),
-  running: msg("Running", { $context: "auto-orchestration node status" }),
+  running: msg({ context: "auto-orchestration node status" })`Running`,
   cancelling: msg("Cancelling"),
   completed: msg("Completed"),
   failed: msg("Failed"),
@@ -113,7 +113,7 @@ const TASK_STATUS_LABELS: Readonly<Record<AutoGraphSummaryTask["status"], string
 /** Localized label for a DAG task node status. */
 export function autoTaskStatusLabel(
   status: AutoGraphSummaryTask["status"],
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(TASK_STATUS_LABELS[status]);
 }
@@ -121,7 +121,7 @@ export function autoTaskStatusLabel(
 /** Localized label for whether Auto classified the request via local rules or a router model. */
 export function autoClassificationLabel(
   classification: AutoRoutingDecision["classification"],
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): string {
   return resolve(classification === "model" ? msg("Router model") : msg("Local rules"));
 }

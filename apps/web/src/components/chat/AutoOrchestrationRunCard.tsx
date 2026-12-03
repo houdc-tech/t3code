@@ -97,10 +97,7 @@ export function autoSideEffectBlockedBannerItem(
     title: resolve(msg("Auto paused retry after side effects")),
     description: input.blocked.failureMessage
       ? resolve(
-          msg("{reason} ({error})", {
-            reason: input.blocked.reason,
-            error: input.blocked.failureMessage,
-          }),
+          msg`${{ reason: input.blocked.reason }} (${{ error: input.blocked.failureMessage }})`,
         )
       : input.blocked.reason,
     ...(input.canSwitchToManual
@@ -124,8 +121,6 @@ function AutoGraphPanel(props: {
   readonly onOpenChildThread?: ((childThreadId: ThreadId) => void) | undefined;
   readonly onOpenDiff?: (() => void) | undefined;
 }) {
-  const gt = useGT();
-  const m = useMessages();
   const {
     data: summary,
     isPending,
@@ -164,8 +159,6 @@ function AutoGraphPanel(props: {
   return (
     <AutoGraphSummaryBody
       summary={summary}
-      m={m}
-      gt={gt}
       onOpenChildThread={props.onOpenChildThread}
       onOpenDiff={props.onOpenDiff}
     />
@@ -174,12 +167,12 @@ function AutoGraphPanel(props: {
 
 function AutoGraphSummaryBody(props: {
   readonly summary: AutoGraphSummary;
-  readonly m: MessageResolver;
-  readonly gt: ReturnType<typeof useGT>;
   readonly onOpenChildThread?: ((childThreadId: ThreadId) => void) | undefined;
   readonly onOpenDiff?: (() => void) | undefined;
 }) {
-  const { summary, m, gt, onOpenDiff } = props;
+  const gt = useGT();
+  const m = useMessages();
+  const { summary, onOpenDiff } = props;
   const verificationTasks = summary.tasks.filter(
     (task) => task.kind === "test" || task.kind === "review",
   );
@@ -218,13 +211,8 @@ function AutoGraphSummaryBody(props: {
       {verificationTasks.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-xs">
           <span className="font-medium text-foreground">
-            {gt("Verification & review: {passed}/{total} passed", {
-              passed: verificationPassed,
-              total: verificationTasks.length,
-            })}
-            {verificationFailed > 0
-              ? ` · ${gt("{count} failed", { count: verificationFailed })}`
-              : ""}
+            {gt`Verification & review: ${{ passed: verificationPassed }}/${{ total: verificationTasks.length }} passed`}
+            {verificationFailed > 0 ? ` · ${gt`${{ count: verificationFailed }} failed`}` : ""}
           </span>
           {hasSameProviderReview ? (
             <Badge variant="warning" size="sm">
@@ -343,8 +331,8 @@ export function AutoOrchestrationRunCard(props: {
           )}
           <Badge variant="secondary" size="sm">
             {isMultiAgent
-              ? gt("Multi-Agent", { $context: "coordinated execution mode" })
-              : gt("Auto", { $context: "automatic model selection" })}
+              ? gt({ context: "coordinated execution mode" })`Multi-Agent`
+              : gt({ context: "automatic model selection" })`Auto`}
           </Badge>
           <span className="truncate font-mono text-2xs font-medium text-foreground">
             {latestAutoRun.providerInstanceId} · {latestAutoRun.modelSelection.model}
@@ -367,7 +355,7 @@ export function AutoOrchestrationRunCard(props: {
               onClick={() => setGraphToggle({ runId: latestAutoRun.id, open: !graphExpanded })}
             >
               {graphExpanded ? <ChevronDownIcon aria-hidden /> : <ChevronRightIcon aria-hidden />}
-              {graphExpanded ? gt("Hide task graph") : gt("Task graph")}
+              {graphExpanded ? gt`Hide task graph` : gt`Task graph`}
             </Button>
           ) : null}
           {hasAuditDetails ? (
@@ -377,7 +365,7 @@ export function AutoOrchestrationRunCard(props: {
               variant="ghost"
               onClick={() => setAuditToggle({ runId: latestAutoRun.id, open: !auditExpanded })}
             >
-              {gt("Attempts ({count})", { count: auditChain.length })}
+              {gt`Attempts (${{ count: auditChain.length }})`}
             </Button>
           ) : null}
           {props.currentExecutionMode !== "manual" && props.onSwitchToManual ? (

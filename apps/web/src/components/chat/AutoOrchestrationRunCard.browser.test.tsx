@@ -12,7 +12,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { decodeMsg } from "gt-react";
+import { mFallback } from "gt-react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -231,7 +231,7 @@ it("streams Multi-Agent task graph summary, opens child thread and diff, and bui
       onSwitchToManual: onSwitch,
       onDismiss,
     },
-    decodeMsg,
+    mFallback,
   );
   expect(banner.variant).toBe("warning");
   expect(banner.id).toContain(multiRun.id);

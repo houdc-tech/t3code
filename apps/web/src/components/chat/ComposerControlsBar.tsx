@@ -63,18 +63,14 @@ function ComposerExecutionRoutingColumn(props: {
           )}
           <span>
             {isMulti
-              ? gt("Multi-Agent", { $context: "coordinated execution mode" })
-              : gt("Auto", { $context: "automatic model selection" })}
+              ? gt({ context: "coordinated execution mode" })`Multi-Agent`
+              : gt({ context: "automatic model selection" })`Auto`}
           </span>
         </div>
         <p className="px-1 text-xs leading-relaxed text-muted-foreground">
           {isMulti
-            ? gt(
-                "Starts your configured lead model to inspect the workspace and delegate parallel subtasks or independent reviews across providers.",
-              )
-            : gt(
-                "Selects an enabled model automatically based on task type and quota, with fallback if startup or transport fails.",
-              )}
+            ? gt`Starts your configured lead model to inspect the workspace and delegate parallel subtasks or independent reviews across providers.`
+            : gt`Selects an enabled model automatically based on task type and quota, with fallback if startup or transport fails.`}
         </p>
       </div>
       <div className="border-t border-border/60 pt-1.5">
@@ -89,7 +85,7 @@ function ComposerExecutionRoutingColumn(props: {
             className="size-3.5 shrink-0 text-muted-foreground"
             aria-hidden="true"
           />
-          <span className="truncate">{gt("Orchestration settings")}</span>
+          <span className="truncate">{gt`Orchestration settings`}</span>
         </button>
       </div>
     </div>
@@ -338,7 +334,7 @@ export function ComposerControlsBar(props: {
       className="shrink-0"
     >
       <CircleAlertIcon className="size-4" />
-      {providerSetupInstanceId ? gt("Open provider settings") : gt("No provider available")}
+      {providerSetupInstanceId ? gt`Open provider settings` : gt`No provider available`}
     </ComposerControl>
   ) : (
     <>

@@ -6,9 +6,11 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { migrationManifest, runMigrations } from "./Migrations.ts";
+import { reconciledV2PreviewHistory } from "./reconcileV2PreviewMigration.ts";
 import PullRequestFilesViewed from "./Migrations/053_PullRequestFilesViewed.ts";
 import RemoveRedundantProjectionIndexes from "./Migrations/056_RemoveRedundantProjectionIndexes.ts";
 import OrchestrationV2 from "./Migrations/055_OrchestrationV2.ts";
+import DelegatedCompletionParentRunIndex from "./Migrations/127_DelegatedCompletionParentRunIndex.ts";
 
 const seedPreview = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -104,6 +106,9 @@ describe("V2 preview upgrade", () => {
         [122, "WorkflowOpenedRunReceipts"],
         [123, "WorkflowRunTagIndex"],
         [124, "PullRequestThreadIndex"],
+        [125, "WorkflowRunReferenceLookup"],
+        [126, "ScheduledTaskPendingOutcome"],
+        [127, "DelegatedCompletionParentRunIndex"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -251,6 +256,9 @@ describe("V2 preview upgrade", () => {
         [122, "WorkflowOpenedRunReceipts"],
         [123, "WorkflowRunTagIndex"],
         [124, "PullRequestThreadIndex"],
+        [125, "WorkflowRunReferenceLookup"],
+        [126, "ScheduledTaskPendingOutcome"],
+        [127, "DelegatedCompletionParentRunIndex"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -267,5 +275,68 @@ describe("V2 preview upgrade", () => {
         history,
       );
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "reconciles legacy 125_DelegatedCompletionParentRunIndex to 127 and runs upstream 125 and 126",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* runMigrations({ toMigrationInclusive: 124 });
+        yield* Migrator.make({})({
+          loader: Migrator.fromRecord({
+            "125_DelegatedCompletionParentRunIndex": DelegatedCompletionParentRunIndex,
+          }),
+        });
+
+        assert.deepStrictEqual(yield* runMigrations(), [
+          [125, "WorkflowRunReferenceLookup"],
+          [126, "ScheduledTaskPendingOutcome"],
+        ]);
+        assert.deepStrictEqual(yield* runMigrations(), []);
+
+        const history = yield* sql<{ readonly migration_id: number; readonly name: string }>`
+          SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id
+        `;
+        assert.deepStrictEqual(
+          history.map((row) => [row.migration_id, row.name] as const),
+          migrationManifest,
+        );
+
+        const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+        assert.ok(columns.some((column) => column.name === "pending_outcome_thread_id"));
+
+        const indexes = yield* sql<{ readonly name: string }>`
+          SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'workflow_run_references_key'
+        `;
+        assert.strictEqual(indexes.length, 1);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect(
+    "reconciles legacy 125 history in reconciledV2PreviewHistory and rejects later ids",
+    () =>
+      Effect.sync(() => {
+        assert.deepStrictEqual(
+          reconciledV2PreviewHistory([
+            { id: 124, name: "PullRequestThreadIndex" },
+            { id: 125, name: "DelegatedCompletionParentRunIndex" },
+          ]),
+          [
+            { id: 124, name: "PullRequestThreadIndex" },
+            { id: 125, name: "WorkflowRunReferenceLookup" },
+            { id: 126, name: "ScheduledTaskPendingOutcome" },
+            { id: 127, name: "DelegatedCompletionParentRunIndex" },
+          ],
+        );
+        assert.strictEqual(
+          reconciledV2PreviewHistory([
+            { id: 124, name: "PullRequestThreadIndex" },
+            { id: 125, name: "DelegatedCompletionParentRunIndex" },
+            { id: 126, name: "UnknownFuture" },
+          ]),
+          null,
+        );
+      }),
   );
 });

@@ -1,0 +1,5 @@
+interface:
+  display_name: "Code Supervisor"
+  short_description: "Coordinate implementation and independent review"
+policy:
+  allow_implicit_invocation: false

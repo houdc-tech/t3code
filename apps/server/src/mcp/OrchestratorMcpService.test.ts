@@ -2397,13 +2397,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           driver: ProviderDriverKind.make("opencode"),
         }),
         models: [
-          ...opencodeSlugs.map((slug) => model(slug, { isLegacy: slug === "oc/m03" })),
+          ...opencodeSlugs.map((slug) =>
+            model(slug, { isLegacy: slug === "oc/m03", isDefault: slug === "oc/m04" }),
+          ),
           model("oc-custom", { isCustom: true }),
         ],
       },
     ];
 
-    const capabilitiesWith = (search?: string, providers = catalog) =>
+    const capabilitiesWith = (search?: string, providers = catalog, preferredModel?: string) =>
       Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.capabilities(scope, search === undefined ? {} : { search });
@@ -2421,6 +2423,12 @@ describe("OrchestratorMcpService provider resolution", () => {
                     ),
                 }),
                 ServerSettings.layerTest({
+                  autoOrchestration: {
+                    providerPolicies:
+                      preferredModel === undefined
+                        ? {}
+                        : { [opencodeInstanceId]: { preferredModel } },
+                  },
                   favorites: [
                     { provider: codexInstanceId, model: "gpt-4" },
                     { provider: opencodeInstanceId, model: "oc/m10" },
@@ -2562,6 +2570,20 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.deepEqual(favorites, [["gpt-4"], ["oc/m10"]]);
       }),
     );
+
+    it.effect.each([
+      { preferred: "oc/m11", expected: "oc/m11" },
+      { preferred: "oc/m02", expected: "oc/m04" },
+      { preferred: "removed", expected: "oc/m04" },
+    ])(
+      "reports the effective delegation default for preference $preferred",
+      ({ preferred, expected }) =>
+        Effect.gen(function* () {
+          const provider = (yield* capabilitiesWith(undefined, catalog, preferred)).providers[1];
+          assert.equal(provider?.defaultModel, expected);
+          assert.include(provider?.models.map((entry) => entry.id) ?? [], expected);
+        }),
+    );
   });
 
   it.effect.each(["already advertised", "newly advertised", "still unavailable"] as const)(
@@ -2654,13 +2676,14 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect("delegates to a model only the parent project's folder config advertises", () =>
+  it.effect("uses the saved workspace model unless a task names a model", () =>
     Effect.gen(function* () {
       const opencodeInstanceId = ProviderInstanceId.make("opencode");
       const workspaceRoot = "/work/uni";
       const model = "uni/medium-local";
+      const machineModel = "opencode/big-pickle";
       const machineModels = [
-        { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
+        { slug: machineModel, name: "Big Pickle", isCustom: false, capabilities: null },
       ];
       const opencode: ServerProvider = {
         ...providerSnapshot({
@@ -2681,7 +2704,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
         ],
       };
-      const commands: Array<unknown> = [];
+      const dispatchedModels: string[] = [];
+      let catalog: ServerProvider = { ...opencode, workspaceSnapshots: [] };
       const task = {
         id: taskId,
         threadId: parentThreadId,
@@ -2700,26 +2724,47 @@ describe("OrchestratorMcpService provider resolution", () => {
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
-                ? parentProjection(commands.length > 0 ? [task] : [])
+                ? parentProjection(dispatchedModels.length > 0 ? [task] : [])
                 : childProjection,
             ),
           dispatch: (command) =>
             Effect.sync(() => {
-              commands.push(command);
+              if (command.type !== "delegated_task.request") throw new Error(command.type);
+              task.model = command.modelSelection.model;
+              dispatchedModels.push(task.model);
               return {
                 sequence: 1,
                 storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
               } as never;
             }),
         }),
-        ServerSettings.layerTest(),
+        ServerSettings.layerTest({
+          providerInstances: { [opencodeInstanceId]: { driver: opencode.driver, enabled: true } },
+          autoOrchestration: {
+            providerPolicies: {
+              [opencodeInstanceId]: { preferredModel: machineModel },
+            },
+          },
+          projectSettingsOverrides: {
+            [projectId]: {
+              autoOrchestration: {
+                providerPolicies: { [opencodeInstanceId]: { preferredModel: model } },
+              },
+            },
+          },
+        }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed([opencode]),
+          getProviders: Effect.sync(() => [catalog]),
           refreshInstance: () => Effect.succeed([opencode]),
-          refreshWorkspaceSnapshot: () => Effect.succeed([opencode]),
+          refreshWorkspaceSnapshot: () =>
+            Effect.sync(() => {
+              catalog = opencode;
+              return [catalog];
+            }),
         }),
         adapterRegistryLayer([opencodeInstanceId]),
         Layer.mock(ProjectService.ProjectService)({
+          workspaceScanDirectory: (cwd) => Effect.succeed(cwd),
           getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
@@ -2728,24 +2773,26 @@ describe("OrchestratorMcpService provider resolution", () => {
       );
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        for (const requested of [undefined, model, machineModel]) {
+          const result = yield* service.delegateTask(scope, {
+            task: "Review the change.",
+            target: {
+              providerInstanceId: opencodeInstanceId,
+              ...(requested === undefined ? {} : { model: requested }),
+            },
+          });
+          assert.equal(result.model, requested ?? model);
+        }
+        assert.deepEqual(dispatchedModels, [model, model, machineModel]);
         const capabilities = yield* service.capabilities(scope, { search: "local" });
+        const provider = capabilities.providers.find(
+          (entry) => entry.providerInstanceId === opencodeInstanceId,
+        );
+        assert.equal(provider?.defaultModel, model);
         assert.deepEqual(
-          capabilities.providers
-            .find((provider) => provider.providerInstanceId === opencodeInstanceId)
-            ?.models.map((listed) => listed.id),
+          provider?.models.map((entry) => entry.id),
           [model],
         );
-        const result = yield* service.delegateTask(scope, {
-          task: "Review the change.",
-          target: { providerInstanceId: opencodeInstanceId, model },
-          mode: "async",
-          clientRequestId: "folder-scoped-model",
-        });
-        assert.equal(result.model, model);
-        assert.deepEqual((commands[0] as { modelSelection: unknown }).modelSelection, {
-          instanceId: opencodeInstanceId,
-          model,
-        });
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );

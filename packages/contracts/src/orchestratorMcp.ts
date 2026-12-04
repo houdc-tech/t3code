@@ -112,7 +112,12 @@ export const OrchestratorMcpTarget = Schema.Struct({
       description: "Prefer `providerInstanceId`.",
     }),
   ),
-  model: Schema.optional(TrimmedNonEmptyString),
+  model: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Omit to inherit the parent's model on the same provider or use the other provider's saved default. Set only when the user asks for a model.",
+    }),
+  ),
   options: Schema.optional(
     OrchestratorMcpTargetOptions.annotate({
       description:
@@ -653,6 +658,9 @@ export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadI
 
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: Schema.optional(
+    ProjectId.annotate({ description: "Target project on the environment." }),
+  ),
   search: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(200)).annotate({
       description: "Match model ids and labels. Replaces the short list.",
@@ -673,6 +681,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  /** Model used for a cross-provider task when the caller omits target.model. */
+  defaultModel: Schema.optionalKey(Schema.String),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,

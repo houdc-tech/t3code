@@ -229,15 +229,13 @@ const make = Effect.gen(function* () {
 
   /** The instance there of the driver the caller named, preferring the one this thread runs on, as a task here does. */
   const resolveRemoteInstance = Effect.fn("RemoteDelegation.resolveRemoteInstance")(function* (
-    scope: ThreadScope,
-    environmentId: EnvironmentId,
+    providers: OrchestratorMcpCapabilitiesResult["providers"],
     requested: {
       readonly driverKind: ProviderDriverKind;
       readonly providerInstanceId: ProviderInstanceId | undefined;
       readonly inheritedInstanceId: ProviderInstanceId;
     },
   ) {
-    const { providers } = yield* forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {});
     if (requested.providerInstanceId !== undefined) {
       const named = providers.find(
         (provider) => provider.providerInstanceId === requested.providerInstanceId,
@@ -323,19 +321,37 @@ const make = Effect.gen(function* () {
             'A task in a linked environment runs in that project\'s checkout; isolation "worktree" is not supported there. Omit isolation, or use t3_thread_launch with environmentId and a worktree workspaceStrategy.',
         });
       }
-      // The provider and model inherit as they do for a task here. Another
-      // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
+      const projectId = yield* resolveRemoteProject(
+        scope,
+        target.environmentId,
+        parent.thread.projectId,
+        target.projectId,
+      );
+      const namedInstance = target.providerInstanceId ?? inherited.instanceId;
+      const needsDefault = target.model === undefined && namedInstance !== inherited.instanceId;
+      const providers =
+        target.driverKind !== undefined || needsDefault
+          ? (yield* forwarding.call(
+              scope,
+              RemoteCapabilitiesTool,
+              target.environmentId,
+              target.model === undefined ? { projectId } : {},
+            )).providers
+          : [];
       const instanceId =
         target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
+          ? namedInstance
+          : yield* resolveRemoteInstance(providers, {
               driverKind: target.driverKind,
               providerInstanceId: target.providerInstanceId,
               inheritedInstanceId: inherited.instanceId,
             });
       const model =
-        target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
+        target.model ??
+        (instanceId === inherited.instanceId
+          ? inherited.model
+          : providers.find((entry) => entry.providerInstanceId === instanceId)?.defaultModel);
       if (model === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "target_required",
@@ -376,12 +392,6 @@ const make = Effect.gen(function* () {
         input.interactionMode === undefined || input.interactionMode === "inherit"
           ? undefined
           : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
-      const projectId = yield* resolveRemoteProject(
-        scope,
-        target.environmentId,
-        parent.thread.projectId,
-        target.projectId,
-      );
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.

@@ -9,7 +9,9 @@ T3 Code supports running parallel agents—either spawned natively by a provider
 | **T3-delegated subagent**    | Agent calls `delegate_task` (supports choosing another provider/model, an isolated git worktree, or a [linked machine](./remote-access.md#link-another-environment)) | Yes—has its own composer                    | In the child thread (and surfaced via parent)            |
 | **Provider-native subagent** | Spawned internally by Claude, Codex, Grok Build, Antigravity, fx, or Pi                                                                                              | Read-only—message the parent thread instead | Bubbles up to the parent thread with the subagent's name |
 
-> Tip: Type `@` and part of a model name (such as `@opus` or `@opus:opencode`) in your prompt to tell the agent which model to delegate to without changing the current thread's model.
+To set a model for future tasks delegated to another provider, open **Settings → Orchestration → Provider policies** and choose that provider's preferred model. A project can override the environment's preference. On a linked machine, the destination project's settings apply. If the preferred model is hidden or no longer listed, T3 Code uses the provider's visible default or its first visible model.
+
+To use a different model for one task, type `@` and part of its name (such as `@opus` or `@opus:opencode`) in your prompt. Tasks delegated to the same provider instance inherit the parent's model unless you name another one.
 
 ## Follow and manage subagents
 

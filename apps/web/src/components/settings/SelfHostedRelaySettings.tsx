@@ -33,27 +33,25 @@ function statusSummary(
   gt: ReturnType<typeof useGT>,
 ): { readonly label: string; readonly tone: "muted" | "success" | "error" } {
   if (!status) {
-    return { label: gt("Loading…"), tone: "muted" };
+    return { label: gt`Loading…`, tone: "muted" };
   }
   switch (status.phase) {
     case "connected":
       return {
         label: status.publicHttpBaseUrl
-          ? gt("Connected · {url}", { url: status.publicHttpBaseUrl })
-          : gt("Connected"),
+          ? gt`Connected · ${{ url: status.publicHttpBaseUrl }}`
+          : gt`Connected`,
         tone: "success",
       };
     case "connecting":
-      return { label: gt("Connecting…"), tone: "muted" };
+      return { label: gt`Connecting…`, tone: "muted" };
     case "disconnected":
-      return { label: gt("Disconnected"), tone: "muted" };
+      return { label: gt`Disconnected`, tone: "muted" };
     case "disabled":
-      return { label: gt("Off"), tone: "muted" };
+      return { label: gt`Off`, tone: "muted" };
     case "error":
       return {
-        label: status.lastError
-          ? gt("Error: {error}", { error: status.lastError })
-          : gt("Connection error"),
+        label: status.lastError ? gt`Error: ${{ error: status.lastError }}` : gt`Connection error`,
         tone: "error",
       };
   }
@@ -146,7 +144,7 @@ export function SelfHostedRelaySettings({
           setAuthCredential("");
           toastManager.add({
             type: "success",
-            title: gt("Self-hosted Relay saved"),
+            title: gt`Self-hosted Relay saved`,
           });
         },
         onFailed: () => {
@@ -170,13 +168,11 @@ export function SelfHostedRelaySettings({
         stackedThreadToast({
           type: "error",
           title:
-            action === "disconnect"
-              ? gt("Could not disconnect relay")
-              : gt("Could not connect relay"),
+            action === "disconnect" ? gt`Could not disconnect relay` : gt`Could not connect relay`,
           description:
             error instanceof Error
               ? (thrownErrorMessage(error, messages) ?? error.message)
-              : gt("Action failed."),
+              : gt`Action failed.`,
         }),
       );
     }
@@ -185,7 +181,7 @@ export function SelfHostedRelaySettings({
   return (
     <>
       <SettingsRow
-        title={gt("Self-hosted Relay")}
+        title={gt`Self-hosted Relay`}
         description={
           canRead ? (
             <span
@@ -200,20 +196,20 @@ export function SelfHostedRelaySettings({
               {summary.label}
             </span>
           ) : (
-            gt("Relay status unavailable for this session.")
+            gt`Relay status unavailable for this session.`
           )
         }
         control={
           <div className="flex items-center gap-2">
             <Button size="sm" variant="ghost" onClick={() => setExpanded((value) => !value)}>
-              {expanded ? gt("Hide") : gt("Configure")}
+              {expanded ? gt`Hide` : gt`Configure`}
             </Button>
             {canEditRelaySettings ? (
               <Switch
                 checked={saved.enabled}
                 disabled={saving}
                 onCheckedChange={handleToggleEnabled}
-                aria-label={gt("Enable Self-hosted Relay")}
+                aria-label={gt`Enable Self-hosted Relay`}
               />
             ) : null}
           </div>
@@ -255,8 +251,8 @@ export function SelfHostedRelaySettings({
               disabled={!canEditRelaySettings || saving}
               placeholder={
                 savedHasCredential && !serverUrlChanged
-                  ? gt("Saved (leave blank to keep current)")
-                  : gt("Enter connector bearer token")
+                  ? gt`Saved (leave blank to keep current)`
+                  : gt`Enter connector bearer token`
               }
               onChange={(event) => setAuthCredential(event.target.value)}
             />
@@ -267,7 +263,7 @@ export function SelfHostedRelaySettings({
                 checked={autoConnect}
                 disabled={!canEditRelaySettings || saving}
                 onCheckedChange={setAutoConnect}
-                aria-label={gt("Auto-connect on startup")}
+                aria-label={gt`Auto-connect on startup`}
               />
               <span>
                 <T>Auto-connect when server starts</T>
@@ -289,8 +285,8 @@ export function SelfHostedRelaySettings({
                     }
                   >
                     {status?.phase === "connected" || status?.phase === "connecting"
-                      ? gt("Disconnect")
-                      : gt("Connect")}
+                      ? gt`Disconnect`
+                      : gt`Connect`}
                   </Button>
                 ) : (
                   <>
@@ -300,7 +296,7 @@ export function SelfHostedRelaySettings({
                       disabled={controlling || saving}
                       onClick={() => void runRelayControl("connect")}
                     >
-                      {gt("Connect")}
+                      {gt`Connect`}
                     </Button>
                     <Button
                       size="sm"
@@ -308,14 +304,14 @@ export function SelfHostedRelaySettings({
                       disabled={controlling || saving}
                       onClick={() => void runRelayControl("disconnect")}
                     >
-                      {gt("Disconnect")}
+                      {gt`Disconnect`}
                     </Button>
                   </>
                 )
               ) : null}
               {canEditRelaySettings ? (
                 <Button size="sm" disabled={!isDirty || saving} onClick={handleSave}>
-                  {saving ? gt("Saving…") : gt("Save")}
+                  {saving ? gt`Saving…` : gt`Save`}
                 </Button>
               ) : null}
             </div>

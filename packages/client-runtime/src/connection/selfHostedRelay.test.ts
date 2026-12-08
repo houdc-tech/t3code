@@ -4,7 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { BearerConnectionProfile, type ConnectionRoute } from "./catalog.ts";
 import { BearerConnectionTarget } from "./model.ts";
-import { connectionRouteKind, connectionRouteLabel, insertRoute } from "./routes.ts";
+import { connectionRouteKind, connectionRouteLabelText, insertRoute } from "./routes.ts";
 import { advertisedSelfHostedRelayEndpoint } from "./selfHostedRelay.ts";
 
 const envId = EnvironmentId.make("env_test");
@@ -43,7 +43,7 @@ describe("self-hosted relay routes", () => {
     const lanRoute = makeRoute("lan", "http://192.168.1.50:3773/");
 
     expect(connectionRouteKind(relayRoute)).toBe("self-hosted-relay");
-    expect(connectionRouteLabel(relayRoute)).toBe("Self-hosted Relay");
+    expect(connectionRouteLabelText(relayRoute)).toBe("Self-hosted Relay");
 
     const ordered = insertRoute([relayRoute], lanRoute);
     expect(ordered.map((r) => connectionRouteKind(r))).toEqual(["lan", "self-hosted-relay"]);

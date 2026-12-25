@@ -1,11 +1,11 @@
 import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import type * as Undici from "undici";
-import {
-  isSecretReference,
-  type SelfHostedRelaySettings,
-  type SelfHostedRelayStatus,
-} from "@t3tools/contracts";
+import type {
+  SelfHostedRelaySettings,
+  SelfHostedRelayStatus,
+} from "@t3tools/contracts/selfHostedRelay";
+import { isSecretReference } from "@t3tools/contracts/settingsSecretValue";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

@@ -1,8 +1,8 @@
+import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import {
-  type AdvertisedEndpoint,
   SELF_HOSTED_RELAY_PROVIDER_ID,
   type SelfHostedRelayStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/selfHostedRelay";
 
 const SELF_HOSTED_RELAY_ROUTE_LABEL = "Self-hosted Relay";
 

@@ -4,11 +4,13 @@ import {
   AuthRelayConfigureScope,
   AuthRelayReadScope,
   AuthRelayWriteScope,
+} from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import {
   DEFAULT_SELF_HOSTED_RELAY_SETTINGS,
-  type EnvironmentId,
   type SelfHostedRelaySettings as SelfHostedRelaySettingsValue,
   type SelfHostedRelayStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/selfHostedRelay";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
